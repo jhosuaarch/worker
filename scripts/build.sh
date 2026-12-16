@@ -123,10 +123,50 @@ if [ "${PROTECTION:-dex2c}" = "shell_v2" ] || [ "${PROTECTION:-dex2c}" = "shellv
     rm -rf "$RUNTIME"
     mkdir -p "$ABS_OUT/result"
     cp -r "$RUNTIME_SRC" "$RUNTIME"
+
+    NDK="$BUNDLE/android-ndk-r30"
+    test -x "$NDK/ndk-build" || { echo "NDK Shell V2 tidak ditemukan: $NDK" >&2; exit 1; }
+    read -r SHELL_CLASS LIB_TOKEN < <(python3 - <<'PY'
+import secrets, string
+word = lambda n: ''.join(secrets.choice(string.ascii_lowercase) for _ in range(n))
+print("com.%s.%s.S%s" % (word(7), word(7), word(7)), word(6))
+PY
+)
+    NATIVE="$RUNTIME/native-build"
+    NATIVE_OUT="$ABS_OUT/shell-v2/native-out"
+    rm -rf "$NATIVE" "$NATIVE_OUT"
+    cp -a "$RUNTIME/native" "$NATIVE"
+    SHELL_SLASH="${SHELL_CLASS//./\/}"
+    cat > "$NATIVE/shell_config.h" <<EOF
+#ifndef SHELL_CONFIG_H
+#define SHELL_CONFIG_H
+#define SHELL_CLASS_SLASH "$SHELL_SLASH"
+#define SHELL_CLASS_DOT "$SHELL_CLASS"
+#define SHELL_LIB_DIR ".$LIB_TOKEN"
+#endif
+EOF
+    sed "s/@LIB@/$LIB_TOKEN/g" "$NATIVE/Android.mk.in" > "$NATIVE/Android.mk"
+    mkdir -p "$NATIVE_OUT"
+    : > "$ABS_OUT/shell_v2.log"
+    if ! "$NDK/ndk-build" -j"$(nproc)" \
+            NDK_PROJECT_PATH="$NATIVE" \
+            APP_BUILD_SCRIPT="$NATIVE/Android.mk" \
+            NDK_APPLICATION_MK="$NATIVE/Application.mk" \
+            >> "$ABS_OUT/shell_v2.log" 2>&1; then
+        echo "Shell V2 gagal membangun lib native" >&2
+        tail -n 40 "$ABS_OUT/shell_v2.log" >&2 || true
+        exit 1
+    fi
+    cp -a "$NATIVE/libs/." "$NATIVE_OUT/"
+    echo "Shell V2: class=$SHELL_CLASS lib=lib$LIB_TOKEN.so" >> "$ABS_OUT/shell_v2.log"
+
     if ! ( cd "$RUNTIME" && java -jar "$RUNTIME/pack.jar" \
             -apk "$ABS_UPLOAD/base.apk" \
-            -unsigned "$ABS_OUT/result/protected.apk" ) \
-            > "$ABS_OUT/shell_v2.log" 2>&1; then
+            -unsigned "$ABS_OUT/result/protected.apk" \
+            -shell-class "$SHELL_CLASS" \
+            -lib "$LIB_TOKEN" \
+            -native "$NATIVE_OUT" ) \
+            >> "$ABS_OUT/shell_v2.log" 2>&1; then
         echo "Shell V2 gagal memproses APK" >&2
         tail -n 40 "$ABS_OUT/shell_v2.log" >&2 || true
         exit 1

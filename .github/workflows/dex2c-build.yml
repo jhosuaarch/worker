@@ -59,14 +59,14 @@ jobs:
           echo "Terdeteksi proteksi: $PROTECTION"
 
       - name: Cache Amice NDK
-        if: steps.detect.outputs.protection == 'dex2c'
+        if: steps.detect.outputs.protection == 'dex2c' || steps.detect.outputs.protection == 'shell_v2' || steps.detect.outputs.protection == 'shellv2'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/amice
           key: amice-${{ env.AMICE_VERSION }}-r30-linux-x86_64
 
       - name: Download Amice NDK
-        if: steps.detect.outputs.protection == 'dex2c'
+        if: steps.detect.outputs.protection == 'dex2c' || steps.detect.outputs.protection == 'shell_v2' || steps.detect.outputs.protection == 'shellv2'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/amice"

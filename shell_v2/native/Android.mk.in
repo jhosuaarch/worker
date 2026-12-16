@@ -1,0 +1,10 @@
+LOCAL_PATH := $(call my-dir)
+
+include $(CLEAR_VARS)
+LOCAL_MODULE := @LIB@
+LOCAL_SRC_FILES := jiagu.cpp memload.cpp utils/aes.c utils/dlopen.c utils/invoke_java.cpp
+LOCAL_C_INCLUDES := $(LOCAL_PATH) $(LOCAL_PATH)/utils
+LOCAL_CFLAGS := -O2 -fvisibility=hidden
+LOCAL_CPPFLAGS := -O2 -fvisibility=hidden -std=c++17
+LOCAL_LDLIBS := -llog
+include $(BUILD_SHARED_LIBRARY)
