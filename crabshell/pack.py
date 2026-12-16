@@ -970,6 +970,37 @@ def patch_shell_loader_constants(original_app: str, original_factory: str):
         f.write(content)
 
 
+
+def build_shell_native_only():
+    print("Building Shell (Native only)...")
+    env = os.environ.copy()
+    java_cmd = find_java_cmd()
+    detected_java_home = java_home_from_cmd(java_cmd)
+    if detected_java_home:
+        env["JAVA_HOME"] = detected_java_home
+    java_bin_dir = str(Path(java_cmd).resolve().parent)
+    path_entries = [entry for entry in env.get("PATH", "").split(os.pathsep) if entry]
+    path_entries = [entry for entry in path_entries if entry != java_bin_dir]
+    path_entries.insert(0, java_bin_dir)
+    env["PATH"] = os.pathsep.join(path_entries)
+    cargo_bin = os.path.expanduser("~/.cargo/bin")
+    if cargo_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
+    if "ANDROID_NDK_HOME" not in env:
+        for path in [os.path.join(env.get("ANDROID_HOME",""), "ndk"), os.path.join(env.get("ANDROID_SDK_ROOT",""), "ndk"), "/opt/android-sdk/ndk"]:
+            if path and os.path.isdir(path):
+                if os.path.exists(os.path.join(path, "ndk-build")):
+                    env["ANDROID_NDK_HOME"] = path
+                    break
+                versions = sorted([d for d in os.listdir(path) if os.path.isdir(os.path.join(path,d)) and d and d[0].isdigit()], key=lambda v:v.split('.'))
+                if versions:
+                    env["ANDROID_NDK_HOME"] = os.path.join(path, versions[-1]); break
+    run_checked_command(
+        ["cargo", "ndk", "-t", "arm64-v8a", "-t", "armeabi-v7a", "-o", "../jniLibs", "build", "--release"],
+        "Build Shell (Native only)",
+        cwd=RUST_SHELL_DIR,
+        env=env,
+    )
 def build_shell():
     print("Building Shell (Native)...")
     env = os.environ.copy()
@@ -1369,6 +1400,7 @@ def pack_apk(
     key_bytes: bytes,
     resources_arsc: Optional[str] = None,
     skip_build: bool = False,
+    cert_sha256: str = "",
 ):
     packer_bin = os.path.join(PACKER_DIR, "target", "release", "packer")
     bootstrap_lib_dir = os.path.join(SHELL_PROJECT_DIR, "app", "src", "main", "jniLibs")
@@ -1417,48 +1449,48 @@ def pack_apk(
     payload_hash = calculate_sha256(payload_path)
     print(f"Payload hash: {payload_hash.hex()}")
 
-    if skip_build:
-        # Prebuilt worker mode: shell/packer were built with zero hashes and a fixed key.
-        # Skip config regeneration and shell rebuild.
-        print("Skip-build mode: using prebuilt packer/shell without hash rebinding.")
-        final_cmd = cmd + ["--payload-in", payload_path]
-        run_checked_command(final_cmd, "Final packing")
-        return
-
-    # Get signing config hash
-    signature_hash = None
-    keystore, ks_pass, key_alias = signing_config
-    if keystore and os.path.exists(keystore):
-        try:
-            # We can't use apksigner verify on a keystore directly easily, 
-            # but we can use keytool to get the cert hash.
-            keytool = shutil.which("keytool")
-            if keytool:
-                out = subprocess.check_output([
-                    keytool, "-list", "-v", 
-                    "-keystore", keystore, 
-                    "-storepass", ks_pass, 
-                    "-alias", key_alias
-                ]).decode()
+    # cert hash for runtime anti-resign binding.
+    signature_hash = b'\x00' * 32
+    explicit_cert = (cert_sha256 or os.environ.get("CRABSHELL_CERT_SHA256") or "").strip().lower().replace(":", "")
+    explicit_cert = "".join(ch for ch in explicit_cert if ch in "0123456789abcdef")
+    if len(explicit_cert) == 64:
+        signature_hash = bytes.fromhex(explicit_cert)
+        print(f"Using explicit cert SHA-256 for anti-resign: {explicit_cert}")
+    else:
+        keystore, ks_pass, key_alias = signing_config
+        if keystore and os.path.exists(keystore):
+            try:
+                keytool = shutil.which("keytool")
+                if keytool:
+                    cmd_kt = [keytool, "-list", "-v", "-keystore", keystore, "-storepass", ks_pass]
+                    if key_alias:
+                        cmd_kt += ["-alias", key_alias]
+                    out = subprocess.check_output(cmd_kt).decode()
+                else:
+                    out = ""
                 for line in out.splitlines():
                     if "SHA256:" in line:
                         hash_str = line.split(":", 1)[1].strip().replace(":", "")
                         signature_hash = bytes.fromhex(hash_str)
+                        print(f"Using keystore cert SHA-256 for anti-resign: {hash_str.lower()}")
                         break
-        except Exception as e:
-            print(f"Warning: Failed to get signature hash from keystore: {e}")
+            except Exception as e:
+                print(f"Warning: Failed to get signature hash from keystore: {e}")
 
-    if not signature_hash:
-        print("Warning: Could not determine signature hash. Using dummy value.")
-        signature_hash = b'\x00' * 32
+    if signature_hash == b'\x00' * 32:
+        if skip_build:
+            print("Skip-build mode: no cert hash bound; CrabShell anti-resign disabled for this build.")
+            final_cmd = cmd + ["--payload-in", payload_path]
+            run_checked_command(final_cmd, "Final packing")
+            return
+        print("Warning: no cert hash bound; CrabShell anti-resign disabled for this build.")
 
-    # Re-generate configs with hashes
+    # Re-generate configs with hashes and rebuild shell native libs (cargo-ndk required).
     generate_config(os.path.join(RUST_SHELL_DIR, "src", "config.rs"), key_bytes, payload_hash, signature_hash)
     generate_config(os.path.join(PACKER_DIR, "src", "config.rs"), key_bytes, payload_hash, signature_hash)
-    
-    # Re-build shell with new config
-    build_shell()
-    
+
+    build_shell_native_only()
+
     # Phase 2: Final pack using pre-generated payload
     print("Phase 2: Final packing...")
     final_cmd = cmd + ["--payload-in", payload_path]
@@ -1676,6 +1708,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--keystore", help="Path to keystore for signing")
     parser.add_argument("--ks-pass", help="Keystore password")
     parser.add_argument("--key-alias", help="Key alias")
+    parser.add_argument("--cert-sha256", help="Hex SHA-256 of signing cert (for pre-sign hash binding)")
     parser.add_argument("--no-sign", action="store_true", help="Skip APK signing")
     parser.add_argument("--skip-build", action="store_true", help="Skip building packer and shell")
     parser.add_argument(
@@ -1791,6 +1824,7 @@ def main():
     keystore = args.keystore or config.get("keystore")
     ks_pass = resolve_ks_pass(args.ks_pass, config.get("ks_pass"))
     key_alias = args.key_alias or config.get("key_alias")
+    cert_sha256 = (args.cert_sha256 or config.get("cert_sha256") or "").strip().lower()
     no_sign = args.no_sign or config.get("no_sign", False)
     skip_build = args.skip_build or config.get("skip_build", False)
 
@@ -1863,6 +1897,7 @@ def main():
             key_bytes,
             resources_arsc,
             skip_build,
+            cert_sha256,
         )
 
         if no_sign:
