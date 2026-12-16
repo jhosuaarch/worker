@@ -971,6 +971,19 @@ def patch_shell_loader_constants(original_app: str, original_factory: str):
 
 
 
+def ensure_cargo_ndk(env: dict[str, str]) -> None:
+    probe = subprocess.run(["cargo", "ndk", "--version"], cwd=RUST_SHELL_DIR, env=env, capture_output=True, text=True)
+    if probe.returncode == 0:
+        return
+    print("cargo-ndk tidak ditemukan, memasang...")
+    run_checked_command(["cargo", "install", "cargo-ndk", "--locked"], "Install cargo-ndk", env=env)
+    # ensure targets
+    rustup = shutil.which("rustup")
+    if rustup:
+        for t in ("aarch64-linux-android", "armv7-linux-androideabi"):
+            subprocess.run(["rustup", "target", "add", t], env=env, capture_output=True, text=True)
+
+
 def build_shell_native_only():
     print("Building Shell (Native only)...")
     env = os.environ.copy()
@@ -987,14 +1000,17 @@ def build_shell_native_only():
     if cargo_bin not in env.get("PATH", ""):
         env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
     if "ANDROID_NDK_HOME" not in env:
-        for path in [os.path.join(env.get("ANDROID_HOME",""), "ndk"), os.path.join(env.get("ANDROID_SDK_ROOT",""), "ndk"), "/opt/android-sdk/ndk"]:
+        for path in [os.path.join(env.get("ANDROID_HOME",""), "ndk"), os.path.join(env.get("ANDROID_SDK_ROOT",""), "ndk"), "/opt/android-sdk/ndk", "/usr/local/lib/android/sdk/ndk"]:
             if path and os.path.isdir(path):
                 if os.path.exists(os.path.join(path, "ndk-build")):
                     env["ANDROID_NDK_HOME"] = path
                     break
-                versions = sorted([d for d in os.listdir(path) if os.path.isdir(os.path.join(path,d)) and d and d[0].isdigit()], key=lambda v:v.split('.'))
+                versions = sorted([d for d in os.listdir(path) if os.path.isdir(os.path.join(path,d)) and d and (d[0].isdigit())], key=lambda v:v.split('.'))
                 if versions:
                     env["ANDROID_NDK_HOME"] = os.path.join(path, versions[-1]); break
+    if "ANDROID_NDK_HOME" not in env:
+        raise RuntimeError("ANDROID_NDK_HOME tidak ditemukan (dibutuhkan untuk anti-resign CrabShell)")
+    ensure_cargo_ndk(env)
     run_checked_command(
         ["cargo", "ndk", "-t", "arm64-v8a", "-t", "armeabi-v7a", "-o", "../jniLibs", "build", "--release"],
         "Build Shell (Native only)",
