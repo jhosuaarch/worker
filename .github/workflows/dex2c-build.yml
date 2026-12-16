@@ -1,0 +1,152 @@
+name: dex2c-build
+
+on:
+  repository_dispatch:
+    types: [dex2c-build]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dex2c-${{ github.event.client_payload.job_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      JOB_ID: ${{ github.event.client_payload.job_id }}
+      API_BASE: ${{ github.event.client_payload.api_base }}
+      WORKER_TOKEN: ${{ github.event.client_payload.worker_token }}
+      AMICE_VERSION: v0.1.6-beta.2
+      AMICE_BUNDLE: amice-android-ndk-r30-linux-x86_64
+      AMICE_SHA256: 1bd8ece74892f0b1ebf51819df8449c913fdbb1243fbd81aabb45038d4d41763
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Mask token
+        run: |
+          if [ -n "$WORKER_TOKEN" ]; then
+            echo "::add-mask::$WORKER_TOKEN"
+          fi
+
+      - name: Validate inputs
+        run: |
+          test -n "$JOB_ID"
+          test -n "$API_BASE"
+          test -n "$WORKER_TOKEN"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Fetch source
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 \
+            -H "Authorization: Bearer $WORKER_TOKEN" \
+            "$API_BASE?action=worker_source&job=$JOB_ID" \
+            -o source.zip
+
+      - name: Detect protection
+        id: detect
+        run: |
+          set -euo pipefail
+          PROTECTION="$(unzip -p source.zip manifest.json | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("protection","dex2c")))')"
+          echo "protection=$PROTECTION" >> "$GITHUB_OUTPUT"
+          echo "Terdeteksi proteksi: $PROTECTION"
+
+      - name: Cache Amice NDK
+        if: steps.detect.outputs.protection == 'dex2c'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/amice
+          key: amice-${{ env.AMICE_VERSION }}-r30-linux-x86_64
+
+      - name: Download Amice NDK
+        if: steps.detect.outputs.protection == 'dex2c'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/amice"
+          cd "$RUNNER_TEMP/amice"
+          if [ ! -d "$AMICE_BUNDLE" ]; then
+            curl -fL --retry 3 -o bundle.tar.gz \
+              "https://github.com/fuqiuluo/amice/releases/download/${AMICE_VERSION}/${AMICE_BUNDLE}.tar.gz"
+            echo "${AMICE_SHA256}  bundle.tar.gz" | sha256sum -c -
+            tar -xzf bundle.tar.gz
+            rm -f bundle.tar.gz
+          fi
+
+      - name: Build codegen CLI
+        if: steps.detect.outputs.protection == 'dex2c'
+        run: |
+          set -euo pipefail
+          mkdir -p .codegen-cli
+          javac -cp engine.jar -d .codegen-cli codegen/CodegenCli.java
+          jar cf codegen-cli.jar -C .codegen-cli .
+
+      - name: Build
+        id: build
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          : > build.log
+          (
+            OFFSET=0
+            while [ ! -f out/stream.stop ] || [ "$(stat -c %s build.log 2>/dev/null || echo 0)" -gt "$OFFSET" ]; do
+              sleep 5
+              SIZE=$(stat -c %s build.log 2>/dev/null || echo 0)
+              while [ "$SIZE" -gt "$OFFSET" ]; do
+                tail -c +$((OFFSET + 1)) build.log | head -c 65536 > chunk.log
+                CHUNK_SIZE=$(stat -c %s chunk.log)
+                [ "$CHUNK_SIZE" -gt 0 ] || break
+                curl -fsS -X POST \
+                  -H "Authorization: Bearer $WORKER_TOKEN" \
+                  --data-urlencode "job=$JOB_ID" \
+                  --data-urlencode "chunk@chunk.log" \
+                  "$API_BASE?action=worker_log" >/dev/null || true
+                OFFSET=$((OFFSET + CHUNK_SIZE))
+              done
+            done
+          ) &
+          STREAM_PID=$!
+          set +e
+          bash scripts/build.sh "$RUNNER_TEMP/amice/$AMICE_BUNDLE" source.zip out > build.log 2>&1
+          CODE=$?
+          touch out/stream.stop
+          wait "$STREAM_PID"
+          exit "$CODE"
+
+      - name: Upload result
+        if: always()
+        run: |
+          set -euo pipefail
+          touch build.log
+          if [ "${{ steps.build.outcome }}" = "success" ] && [ -f out/result.zip ]; then
+            if curl --fail-with-body -L --retry 3 \
+              -H "Authorization: Bearer $WORKER_TOKEN" \
+              -F "job=$JOB_ID" \
+              -F "result=@out/result.zip" \
+              -F "log=@build.log" \
+              "$API_BASE?action=worker_upload"; then
+              exit 0
+            fi
+            curl --fail-with-body -L --retry 3 \
+              -H "Authorization: Bearer $WORKER_TOKEN" \
+              -F "job=$JOB_ID" \
+              -F "failed=1" \
+              -F "error=Upload hasil gagal" \
+              -F "log=@build.log" \
+              "$API_BASE?action=worker_upload" || true
+            exit 1
+          fi
+          curl --fail-with-body -L --retry 3 \
+            -H "Authorization: Bearer $WORKER_TOKEN" \
+            -F "job=$JOB_ID" \
+            -F "failed=1" \
+            -F "error=Build gagal" \
+            -F "log=@build.log" \
+            "$API_BASE?action=worker_upload"
