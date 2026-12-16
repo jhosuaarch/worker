@@ -980,7 +980,7 @@ def ensure_cargo_ndk(env: dict[str, str]) -> None:
     # ensure targets
     rustup = shutil.which("rustup")
     if rustup:
-        for t in ("aarch64-linux-android", "armv7-linux-androideabi"):
+        for t in ("aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android"):
             subprocess.run(["rustup", "target", "add", t], env=env, capture_output=True, text=True)
 
 
@@ -1012,7 +1012,7 @@ def build_shell_native_only():
         raise RuntimeError("ANDROID_NDK_HOME tidak ditemukan (dibutuhkan untuk anti-resign CrabShell)")
     ensure_cargo_ndk(env)
     run_checked_command(
-        ["cargo", "ndk", "-t", "arm64-v8a", "-t", "armeabi-v7a", "-o", "../jniLibs", "build", "--release"],
+        ["cargo", "ndk", "-t", "arm64-v8a", "-t", "armeabi-v7a", "-t", "x86_64", "-o", "../jniLibs", "build", "--release"],
         "Build Shell (Native only)",
         cwd=RUST_SHELL_DIR,
         env=env,
