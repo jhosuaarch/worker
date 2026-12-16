@@ -127,9 +127,13 @@ if [ "${PROTECTION:-dex2c}" = "shell_v2" ] || [ "${PROTECTION:-dex2c}" = "shellv
     NDK="$BUNDLE/android-ndk-r30"
     test -x "$NDK/ndk-build" || { echo "NDK Shell V2 tidak ditemukan: $NDK" >&2; exit 1; }
     read -r SHELL_CLASS LIB_TOKEN < <(python3 - <<'PY'
-import secrets, string
-word = lambda n: ''.join(secrets.choice(string.ascii_lowercase) for _ in range(n))
-print("com.%s.%s.S%s" % (word(7), word(7), word(7)), word(6))
+import keyword, secrets, string
+def word(n):
+    while True:
+        value = ''.join(secrets.choice(string.ascii_lowercase) for _ in range(n))
+        if not keyword.iskeyword(value):
+            return value
+print("%s.S%s" % (word(8), word(7)), word(6))
 PY
 )
     NATIVE="$RUNTIME/native-build"
