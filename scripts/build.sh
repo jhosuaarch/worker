@@ -244,6 +244,9 @@ if [ "${PROTECTION:-dex2c}" = "crabshell" ]; then
     ARGS=(python3 "$CRAB/pack.py" --target "$ABS_UPLOAD/base.apk" --output "$ABS_OUT/result/protected.apk" --skip-build)
     if [ -n "${CRABSHELL_CERT_SHA256:-}" ]; then
         export CRABSHELL_CERT_SHA256
+        echo "CrabShell anti-resign cert SHA-256: ${CRABSHELL_CERT_SHA256}" >> "$ABS_OUT/crabshell.log"
+    else
+        echo "CrabShell anti-resign: disabled (no cert hash)" >> "$ABS_OUT/crabshell.log"
     fi
     IFS=$'\n, ' read -r -a _cs_keep_class <<< "${CRABSHELL_KEEP_CLASS:-}"
     IFS=$'\n, ' read -r -a _cs_keep_prefix <<< "${CRABSHELL_KEEP_PREFIX:-}"

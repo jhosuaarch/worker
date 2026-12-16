@@ -1467,12 +1467,14 @@ def pack_apk(
 
     # cert hash for runtime anti-resign binding.
     signature_hash = b'\x00' * 32
-    explicit_cert = (cert_sha256 or os.environ.get("CRABSHELL_CERT_SHA256") or "").strip().lower().replace(":", "")
-    explicit_cert = "".join(ch for ch in explicit_cert if ch in "0123456789abcdef")
+    requested_cert = (cert_sha256 or os.environ.get("CRABSHELL_CERT_SHA256") or "").strip().lower().replace(":", "")
+    explicit_cert = "".join(ch for ch in requested_cert if ch in "0123456789abcdef")
     if len(explicit_cert) == 64:
         signature_hash = bytes.fromhex(explicit_cert)
         print(f"Using explicit cert SHA-256 for anti-resign: {explicit_cert}")
     else:
+        if requested_cert:
+            raise RuntimeError(f"CRABSHELL_CERT_SHA256 tidak valid: {requested_cert!r}")
         keystore, ks_pass, key_alias = signing_config
         if keystore and os.path.exists(keystore):
             try:
@@ -1494,6 +1496,8 @@ def pack_apk(
                 print(f"Warning: Failed to get signature hash from keystore: {e}")
 
     if signature_hash == b'\x00' * 32:
+        if requested_cert:
+            raise RuntimeError("Anti-resign diminta tapi cert hash tidak bisa dipakai")
         if skip_build:
             print("Skip-build mode: no cert hash bound; CrabShell anti-resign disabled for this build.")
             final_cmd = cmd + ["--payload-in", payload_path]
