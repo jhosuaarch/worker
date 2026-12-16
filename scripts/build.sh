@@ -49,6 +49,9 @@ print("DPT_DISABLE_ACF=" + boolean(m.get("dpt_disable_acf"), False))
 print("RESGUARD_DEX_LEVEL=" + shlex.quote(str(m.get("resguard_dex_level", "0"))))
 print("RESGUARD_CONFUSE_ZIP=" + boolean(m.get("resguard_confuse_zip"), False))
 print("RESGUARD_SKIP_MANIFEST=" + boolean(m.get("resguard_skip_manifest"), False))
+print("CRABSHELL_KEYSTORE=" + shlex.quote(str(m.get("crabshell_keystore", ""))))
+print("CRABSHELL_KS_PASS=" + shlex.quote(str(m.get("crabshell_ks_pass", ""))))
+print("CRABSHELL_KEY_ALIAS=" + shlex.quote(str(m.get("crabshell_key_alias", ""))))
 abis = m.get("abis") or ["arm64-v8a", "armeabi-v7a"]
 print("ABIS=" + shlex.quote(" ".join(str(a) for a in abis)))
 PY
@@ -212,6 +215,44 @@ if [ "${PROTECTION:-dex2c}" = "resguard" ]; then
         exit 1
     fi
     test -f "$ABS_OUT/result/protected.apk" || { echo "Output ResGuard tidak ditemukan" >&2; exit 1; }
+    (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
+    exit 0
+fi
+
+if [ "${PROTECTION:-dex2c}" = "crabshell" ]; then
+    ABS_UPLOAD="$(cd "$UPLOAD" && pwd)"
+    ABS_OUT="$(cd "$OUT" && pwd)"
+    test -f "$ABS_UPLOAD/base.apk" || { echo "base.apk tidak ada di source" >&2; exit 1; }
+    CRAB="$SCRIPT_DIR/../crabshell"
+    test -f "$CRAB/pack.py" || { echo "CrabShell tidak tersedia di worker" >&2; exit 1; }
+
+    export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
+    export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+    export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk}"
+    export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$ANDROID_HOME/platform-tools:$PATH"
+    export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/default-java}"
+    export CRABSHELL_TOOLCHAIN_DIR="$CRAB/.toolchain"
+
+    mkdir -p "$ABS_OUT/result" "$CRABSHELL_TOOLCHAIN_DIR"
+    : > "$ABS_OUT/crabshell.log"
+
+    ARGS=(python3 "$CRAB/pack.py" --target "$ABS_UPLOAD/base.apk" --output "$ABS_OUT/result/protected.apk" --skip-build)
+    if [ -n "${CRABSHELL_KEYSTORE:-}" ] && [ -n "${CRABSHELL_KS_PASS:-}" ]; then
+        ARGS+=(--keystore "$CRABSHELL_KEYSTORE" --ks-pass "$CRABSHELL_KS_PASS")
+        if [ -n "${CRABSHELL_KEY_ALIAS:-}" ]; then
+            ARGS+=(--key-alias "$CRABSHELL_KEY_ALIAS")
+        fi
+    else
+        ARGS+=(--no-sign)
+    fi
+
+    echo "CrabShell: $(python3 --version 2>&1 | tail -1)" >> "$ABS_OUT/crabshell.log"
+    if ! ( cd "$CRAB" && "${ARGS[@]}" ) >> "$ABS_OUT/crabshell.log" 2>&1; then
+        echo "CrabShell gagal memproses APK" >&2
+        tail -n 60 "$ABS_OUT/crabshell.log" >&2 || true
+        exit 1
+    fi
+    test -f "$ABS_OUT/result/protected.apk" || { echo "Output CrabShell tidak ditemukan" >&2; exit 1; }
     (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
     exit 0
 fi
