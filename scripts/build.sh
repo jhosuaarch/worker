@@ -269,15 +269,45 @@ if [ "${PROTECTION:-dex2c}" = "obfuscapk" ]; then
         exit 1
     fi
     echo "Obfuscapk: menjalankan obfuscation (${OBF_COUNT} teknik)..."
-    if ! docker run --rm -u "$(id -u):$(id -g)" -v "$ABS_OUT:/workdir" "$IMAGE" "${OBF_ARGS[@]}" >> "$ABS_OUT/obfuscapk.log" 2>&1; then
-        if grep -q "Unsigned short value out of range" "$ABS_OUT/obfuscapk.log" 2>/dev/null; then
-            echo "Obfuscapk gagal: APK terlalu besar untuk apktool (batas dex/method). Coba matikan sebagian teknik rename atau gunakan engine lain." >&2
+    OBF_BUILT=0
+    OBF_NEEDS_ALIGN=0
+    if docker run --rm -u "$(id -u):$(id -g)" -v "$ABS_OUT:/workdir" "$IMAGE" "${OBF_ARGS[@]}" >> "$ABS_OUT/obfuscapk.log" 2>&1; then
+        OBF_BUILT=1
+    else
+        if grep -qE "Unsigned short value out of range|Error while writing instruction" "$ABS_OUT/obfuscapk.log" 2>/dev/null && [ -f "$ABS_OUT/obf-work/base/apktool.yml" ]; then
+            echo "Obfuscapk: dex melewati batas 64K, mencoba rebuild dengan pemecahan dex..."
+            OBF_REBUILD_FLAGS=()
+            if [ "${OBFUSCAPK_USE_AAPT2:-false}" = "true" ]; then OBF_REBUILD_FLAGS+=(--use-aapt2); fi
+            if python3 "$SCRIPT_DIR/obf_rebuild.py" "$ABS_OUT/obf-work/base" "$ABS_OUT/result/protected.apk" "$ABS_OUT/obf-rebuild-work" "${OBF_REBUILD_FLAGS[@]}" >> "$ABS_OUT/obfuscapk.log" 2>&1; then
+                OBF_BUILT=1
+                OBF_NEEDS_ALIGN=1
+            fi
         fi
-        echo "Obfuscapk gagal memproses APK" >&2
-        tail -n 60 "$ABS_OUT/obfuscapk.log" >&2 || true
-        exit 1
+        if [ "$OBF_BUILT" -ne 1 ]; then
+            if grep -q "Unsigned short value out of range" "$ABS_OUT/obfuscapk.log" 2>/dev/null; then
+                echo "Obfuscapk gagal: APK terlalu besar untuk apktool (batas dex/method) dan pemecahan dex otomatis tidak berhasil. Coba matikan sebagian teknik rename atau gunakan engine lain." >&2
+            fi
+            echo "Obfuscapk gagal memproses APK" >&2
+            tail -n 60 "$ABS_OUT/obfuscapk.log" >&2 || true
+            exit 1
+        fi
     fi
     test -f "$ABS_OUT/result/protected.apk" || { echo "Output Obfuscapk tidak ditemukan" >&2; tail -n 30 "$ABS_OUT/obfuscapk.log" >&2 || true; exit 1; }
+    if [ "$OBF_NEEDS_ALIGN" -eq 1 ]; then
+        ALIGN="$(command -v zipalign || true)"
+        if [ -z "$ALIGN" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/build-tools" ]; then
+            ALIGN="$(find "$ANDROID_HOME/build-tools" -name zipalign -type f 2>/dev/null | sort -V | tail -n1)"
+        fi
+        if [ -n "$ALIGN" ]; then
+            "$ALIGN" -f -p 4 "$ABS_OUT/result/protected.apk" "$ABS_OUT/result/protected-aligned.apk" || {
+                echo "Gagal zipalign Obfuscapk" >&2
+                exit 1
+            }
+            mv "$ABS_OUT/result/protected-aligned.apk" "$ABS_OUT/result/protected.apk"
+        else
+            echo "zipalign tidak ditemukan, output Obfuscapk belum selaras" >&2
+        fi
+    fi
     (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
     exit 0
 fi
