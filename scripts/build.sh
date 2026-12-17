@@ -49,14 +49,19 @@ print("DPT_DISABLE_ACF=" + boolean(m.get("dpt_disable_acf"), False))
 print("RESGUARD_DEX_LEVEL=" + shlex.quote(str(m.get("resguard_dex_level", "0"))))
 print("RESGUARD_CONFUSE_ZIP=" + boolean(m.get("resguard_confuse_zip"), False))
 print("RESGUARD_SKIP_MANIFEST=" + boolean(m.get("resguard_skip_manifest"), False))
-print("OBFUSCAPK_TECHNIQUES=" + shlex.quote(str(m.get("obfuscapk_techniques", ""))))
-print("OBFUSCAPK_IGNORE_LIBS=" + boolean(m.get("obfuscapk_ignore_libs"), True))
-print("OBFUSCAPK_USE_AAPT2=" + boolean(m.get("obfuscapk_use_aapt2"), False))
 abis = m.get("abis") or ["arm64-v8a", "armeabi-v7a"]
 print("ABIS=" + shlex.quote(" ".join(str(a) for a in abis)))
 PY
 source "$OUT/meta.env"
-echo "Mulai build: PROTECTION=${PROTECTION:-dex2c}"
+case "${PROTECTION:-dex2c}" in
+    secshell) ENGINE_LABEL="Shell V3" ;;
+    dpt) ENGINE_LABEL="Shell V1" ;;
+    shell_v2|shellv2) ENGINE_LABEL="Shell V2" ;;
+    resguard) ENGINE_LABEL="ResGuard" ;;
+    none) ENGINE_LABEL="Tanpa proteksi" ;;
+    *) ENGINE_LABEL="${PROTECTION:-dex2c}" ;;
+esac
+echo "Mulai build: engine=$ENGINE_LABEL"
 
 if [ "${PROTECTION:-dex2c}" = "dpt" ]; then
     ABS_UPLOAD="$(cd "$UPLOAD" && pwd)"
@@ -219,130 +224,37 @@ if [ "${PROTECTION:-dex2c}" = "resguard" ]; then
     exit 0
 fi
 
-if [ "${PROTECTION:-dex2c}" = "obfuscapk" ]; then
-    ABS_UPLOAD="$(cd "$UPLOAD" && pwd)"
-    ABS_OUT="$(cd "$OUT" && pwd)"
-    test -f "$ABS_UPLOAD/base.apk" || { echo "base.apk tidak ada di source" >&2; exit 1; }
-    command -v docker >/dev/null 2>&1 || { echo "Docker tidak tersedia di worker" >&2; exit 1; }
-    IMAGE="${OBFUSCAPK_IMAGE:-claudiugeorgiu/obfuscapk:latest}"
-    mkdir -p "$ABS_OUT/result" "$ABS_OUT/obf-work"
-    : > "$ABS_OUT/obfuscapk.log"
-
-    OBF_ORDER=(ClassRename MethodRename FieldRename ConstStringEncryption ResStringEncryption AssetEncryption LibEncryption CallIndirection Reflection AdvancedReflection ArithmeticBranch Goto MethodOverload Nop Reorder DebugRemoval RandomManifest)
-    declare -A OBF_SELECTED=()
-    OBF_COUNT=0
-    IFS=$', \n\t' read -r -a _obf_requested <<< "${OBFUSCAPK_TECHNIQUES:-}"
-    for t in "${_obf_requested[@]}"; do
-        [ -n "$t" ] || continue
-        found=0
-        for valid in "${OBF_ORDER[@]}"; do
-            if [ "$t" = "$valid" ]; then found=1; break; fi
-        done
-        if [ "$found" -ne 1 ]; then
-            echo "Teknik Obfuscapk tidak dikenal: $t" >&2
-            exit 1
-        fi
-        if [ -z "${OBF_SELECTED[$t]:-}" ]; then
-            OBF_SELECTED["$t"]=1
-            OBF_COUNT=$((OBF_COUNT + 1))
-        fi
-    done
-    if [ "$OBF_COUNT" -eq 0 ]; then
-        echo "Pilih minimal satu teknik Obfuscapk" >&2
-        exit 1
-    fi
-
-    OBF_ARGS=(-w /workdir/obf-work -d /workdir/result/protected.apk)
-    if [ "${OBFUSCAPK_IGNORE_LIBS:-false}" = "true" ]; then OBF_ARGS+=(-i); fi
-    if [ "${OBFUSCAPK_USE_AAPT2:-false}" = "true" ]; then OBF_ARGS+=(--use-aapt2); fi
-    for t in "${OBF_ORDER[@]}"; do
-        if [ -n "${OBF_SELECTED[$t]:-}" ]; then OBF_ARGS+=(-o "$t"); fi
-    done
-    OBF_ARGS+=(-o Rebuild -o NewAlignment)
-    OBF_ARGS+=(/workdir/upload/base.apk)
-
-    echo "Obfuscapk: image=$IMAGE teknik=${OBFUSCAPK_TECHNIQUES:-}" >> "$ABS_OUT/obfuscapk.log"
-    echo "Obfuscapk: $(echo "${OBF_ARGS[@]}" | tr ' ' ' ')"
-    if ! docker pull "$IMAGE" >> "$ABS_OUT/obfuscapk.log" 2>&1; then
-        echo "Gagal mengambil image Obfuscapk" >&2
-        tail -n 30 "$ABS_OUT/obfuscapk.log" >&2 || true
-        exit 1
-    fi
-    echo "Obfuscapk: menjalankan obfuscation (${OBF_COUNT} teknik)..."
-    OBF_BUILT=0
-    OBF_NEEDS_ALIGN=0
-    if docker run --rm -u "$(id -u):$(id -g)" -v "$ABS_OUT:/workdir" "$IMAGE" "${OBF_ARGS[@]}" >> "$ABS_OUT/obfuscapk.log" 2>&1; then
-        OBF_BUILT=1
-    else
-        if grep -qE "Unsigned short value out of range|Error while writing instruction" "$ABS_OUT/obfuscapk.log" 2>/dev/null && [ -f "$ABS_OUT/obf-work/base/apktool.yml" ]; then
-            echo "Obfuscapk: dex melewati batas 64K, mencoba rebuild dengan pemecahan dex..."
-            OBF_REBUILD_FLAGS=()
-            if [ "${OBFUSCAPK_USE_AAPT2:-false}" = "true" ]; then OBF_REBUILD_FLAGS+=(--use-aapt2); fi
-            if python3 "$SCRIPT_DIR/obf_rebuild.py" "$ABS_OUT/obf-work/base" "$ABS_OUT/result/protected.apk" "$ABS_OUT/obf-rebuild-work" "${OBF_REBUILD_FLAGS[@]}" >> "$ABS_OUT/obfuscapk.log" 2>&1; then
-                OBF_BUILT=1
-                OBF_NEEDS_ALIGN=1
-            fi
-        fi
-        if [ "$OBF_BUILT" -ne 1 ]; then
-            if grep -q "Unsigned short value out of range" "$ABS_OUT/obfuscapk.log" 2>/dev/null; then
-                echo "Obfuscapk gagal: APK terlalu besar untuk apktool (batas dex/method) dan pemecahan dex otomatis tidak berhasil. Coba matikan sebagian teknik rename atau gunakan engine lain." >&2
-            fi
-            echo "Obfuscapk gagal memproses APK" >&2
-            tail -n 60 "$ABS_OUT/obfuscapk.log" >&2 || true
-            exit 1
-        fi
-    fi
-    test -f "$ABS_OUT/result/protected.apk" || { echo "Output Obfuscapk tidak ditemukan" >&2; tail -n 30 "$ABS_OUT/obfuscapk.log" >&2 || true; exit 1; }
-    if [ "$OBF_NEEDS_ALIGN" -eq 1 ]; then
-        ALIGN="$(command -v zipalign || true)"
-        if [ -z "$ALIGN" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/build-tools" ]; then
-            ALIGN="$(find "$ANDROID_HOME/build-tools" -name zipalign -type f 2>/dev/null | sort -V | tail -n1)"
-        fi
-        if [ -n "$ALIGN" ]; then
-            "$ALIGN" -f -p 4 "$ABS_OUT/result/protected.apk" "$ABS_OUT/result/protected-aligned.apk" || {
-                echo "Gagal zipalign Obfuscapk" >&2
-                exit 1
-            }
-            mv "$ABS_OUT/result/protected-aligned.apk" "$ABS_OUT/result/protected.apk"
-        else
-            echo "zipalign tidak ditemukan, output Obfuscapk belum selaras" >&2
-        fi
-    fi
-    (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
-    exit 0
-fi
-
 if [ "${PROTECTION:-dex2c}" = "secshell" ]; then
     ABS_UPLOAD="$(cd "$UPLOAD" && pwd)"
     ABS_OUT="$(cd "$OUT" && pwd)"
     test -f "$ABS_UPLOAD/base.apk" || { echo "base.apk tidak ada di source" >&2; exit 1; }
     SEC_DIR="$SCRIPT_DIR/../secshell"
-    test -f "$SEC_DIR/pack.py" || { echo "Packer SecShell tidak tersedia di worker" >&2; exit 1; }
+    test -f "$SEC_DIR/pack.py" || { echo "Packer Shell V3 tidak tersedia di worker" >&2; exit 1; }
     command -v java >/dev/null 2>&1 || { echo "Java tidak tersedia di worker" >&2; exit 1; }
     command -v javac >/dev/null 2>&1 || { echo "javac tidak tersedia di worker" >&2; exit 1; }
     mkdir -p "$ABS_OUT/result"
     : > "$ABS_OUT/secshell.log"
-    echo "SecShell: memulai packing (eksperimental)..."
+    echo "Shell V3: mulai memproses APK..."
     if ! python3 "$SEC_DIR/pack.py" "$ABS_UPLOAD/base.apk" "$ABS_OUT/result/protected.apk" "$ABS_OUT/secshell-work" >> "$ABS_OUT/secshell.log" 2>&1; then
-        echo "SecShell gagal memproses APK" >&2
+        echo "Shell V3 gagal memproses APK" >&2
         tail -n 60 "$ABS_OUT/secshell.log" >&2 || true
         exit 1
     fi
-    test -f "$ABS_OUT/result/protected.apk" || { echo "Output SecShell tidak ditemukan" >&2; tail -n 30 "$ABS_OUT/secshell.log" >&2 || true; exit 1; }
+    test -f "$ABS_OUT/result/protected.apk" || { echo "Output Shell V3 tidak ditemukan" >&2; tail -n 30 "$ABS_OUT/secshell.log" >&2 || true; exit 1; }
     ALIGN="$(command -v zipalign || true)"
     if [ -z "$ALIGN" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/build-tools" ]; then
         ALIGN="$(find "$ANDROID_HOME/build-tools" -name zipalign -type f 2>/dev/null | sort -V | tail -n1)"
     fi
     if [ -n "$ALIGN" ]; then
         "$ALIGN" -f -p 4 "$ABS_OUT/result/protected.apk" "$ABS_OUT/result/protected-aligned.apk" || {
-            echo "Gagal zipalign SecShell" >&2
+            echo "Gagal zipalign Shell V3" >&2
             exit 1
         }
         mv "$ABS_OUT/result/protected-aligned.apk" "$ABS_OUT/result/protected.apk"
     else
-        echo "zipalign tidak ditemukan, output SecShell belum selaras" >&2
+        echo "zipalign tidak ditemukan, output Shell V3 belum selaras" >&2
     fi
-    echo "SecShell: selesai"
+    echo "Shell V3: packing APK selesai"
     (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
     exit 0
 fi

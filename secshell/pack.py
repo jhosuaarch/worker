@@ -20,7 +20,7 @@ DEX_INNER = "secshell.dex"
 
 
 def log(msg):
-    print("[SecShell] " + msg, flush=True)
+    print("[Shell V3] " + msg, flush=True)
 
 
 def run(cmd, what, capture=False):
