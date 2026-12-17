@@ -290,6 +290,7 @@ if [ "${PROTECTION:-dex2c}" = "obfuscapk" ]; then
 
     OBF_ORDER=(ClassRename MethodRename FieldRename ConstStringEncryption ResStringEncryption AssetEncryption LibEncryption CallIndirection Reflection AdvancedReflection ArithmeticBranch Goto MethodOverload Nop Reorder DebugRemoval RandomManifest)
     declare -A OBF_SELECTED=()
+    OBF_COUNT=0
     IFS=$', \n\t' read -r -a _obf_requested <<< "${OBFUSCAPK_TECHNIQUES:-}"
     for t in "${_obf_requested[@]}"; do
         [ -n "$t" ] || continue
@@ -301,9 +302,12 @@ if [ "${PROTECTION:-dex2c}" = "obfuscapk" ]; then
             echo "Teknik Obfuscapk tidak dikenal: $t" >&2
             exit 1
         fi
-        OBF_SELECTED["$t"]=1
+        if [ -z "${OBF_SELECTED[$t]:-}" ]; then
+            OBF_SELECTED["$t"]=1
+            OBF_COUNT=$((OBF_COUNT + 1))
+        fi
     done
-    if [ "${#OBF_SELECTED[@]}" -eq 0 ]; then
+    if [ "$OBF_COUNT" -eq 0 ]; then
         echo "Pilih minimal satu teknik Obfuscapk" >&2
         exit 1
     fi
@@ -318,12 +322,17 @@ if [ "${PROTECTION:-dex2c}" = "obfuscapk" ]; then
     OBF_ARGS+=(/workdir/upload/base.apk)
 
     echo "Obfuscapk: image=$IMAGE teknik=${OBFUSCAPK_TECHNIQUES:-}" >> "$ABS_OUT/obfuscapk.log"
+    echo "Obfuscapk: $(echo "${OBF_ARGS[@]}" | tr ' ' ' ')"
     if ! docker pull "$IMAGE" >> "$ABS_OUT/obfuscapk.log" 2>&1; then
         echo "Gagal mengambil image Obfuscapk" >&2
         tail -n 30 "$ABS_OUT/obfuscapk.log" >&2 || true
         exit 1
     fi
+    echo "Obfuscapk: menjalankan obfuscation (${OBF_COUNT} teknik)..."
     if ! docker run --rm -u "$(id -u):$(id -g)" -v "$ABS_OUT:/workdir" "$IMAGE" "${OBF_ARGS[@]}" >> "$ABS_OUT/obfuscapk.log" 2>&1; then
+        if grep -q "Unsigned short value out of range" "$ABS_OUT/obfuscapk.log" 2>/dev/null; then
+            echo "Obfuscapk gagal: APK terlalu besar untuk apktool (batas dex/method). Coba matikan sebagian teknik rename atau gunakan engine lain." >&2
+        fi
         echo "Obfuscapk gagal memproses APK" >&2
         tail -n 60 "$ABS_OUT/obfuscapk.log" >&2 || true
         exit 1
