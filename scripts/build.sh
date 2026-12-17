@@ -49,14 +49,6 @@ print("DPT_DISABLE_ACF=" + boolean(m.get("dpt_disable_acf"), False))
 print("RESGUARD_DEX_LEVEL=" + shlex.quote(str(m.get("resguard_dex_level", "0"))))
 print("RESGUARD_CONFUSE_ZIP=" + boolean(m.get("resguard_confuse_zip"), False))
 print("RESGUARD_SKIP_MANIFEST=" + boolean(m.get("resguard_skip_manifest"), False))
-print("CRABSHELL_KEYSTORE=" + shlex.quote(str(m.get("crabshell_keystore", ""))))
-print("CRABSHELL_KS_PASS=" + shlex.quote(str(m.get("crabshell_ks_pass", ""))))
-print("CRABSHELL_KEY_ALIAS=" + shlex.quote(str(m.get("crabshell_key_alias", ""))))
-print("CRABSHELL_CERT_SHA256=" + shlex.quote(str(m.get("crabshell_cert_sha256", ""))))
-print("CRABSHELL_KEEP_CLASS=" + shlex.quote(str(m.get("crabshell_keep_class", ""))))
-print("CRABSHELL_KEEP_PREFIX=" + shlex.quote(str(m.get("crabshell_keep_prefix", ""))))
-print("CRABSHELL_KEEP_LIB=" + shlex.quote(str(m.get("crabshell_keep_lib", ""))))
-print("CRABSHELL_ENCRYPT_ASSET=" + shlex.quote(str(m.get("crabshell_encrypt_asset", ""))))
 print("OBFUSCAPK_TECHNIQUES=" + shlex.quote(str(m.get("obfuscapk_techniques", ""))))
 print("OBFUSCAPK_IGNORE_LIBS=" + boolean(m.get("obfuscapk_ignore_libs"), True))
 print("OBFUSCAPK_USE_AAPT2=" + boolean(m.get("obfuscapk_use_aapt2"), False))
@@ -223,58 +215,6 @@ if [ "${PROTECTION:-dex2c}" = "resguard" ]; then
         exit 1
     fi
     test -f "$ABS_OUT/result/protected.apk" || { echo "Output ResGuard tidak ditemukan" >&2; exit 1; }
-    (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
-    exit 0
-fi
-
-if [ "${PROTECTION:-dex2c}" = "crabshell" ]; then
-    ABS_UPLOAD="$(cd "$UPLOAD" && pwd)"
-    ABS_OUT="$(cd "$OUT" && pwd)"
-    test -f "$ABS_UPLOAD/base.apk" || { echo "base.apk tidak ada di source" >&2; exit 1; }
-    CRAB="$SCRIPT_DIR/../crabshell"
-    test -f "$CRAB/pack.py" || { echo "CrabShell tidak tersedia di worker" >&2; exit 1; }
-
-    export ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}"
-    export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-    export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk}"
-    export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$ANDROID_HOME/platform-tools:$PATH"
-    export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/default-java}"
-    export CRABSHELL_TOOLCHAIN_DIR="$CRAB/.toolchain"
-
-    mkdir -p "$ABS_OUT/result" "$CRABSHELL_TOOLCHAIN_DIR"
-    : > "$ABS_OUT/crabshell.log"
-
-    ARGS=(python3 "$CRAB/pack.py" --target "$ABS_UPLOAD/base.apk" --output "$ABS_OUT/result/protected.apk" --skip-build)
-    if [ -n "${CRABSHELL_CERT_SHA256:-}" ]; then
-        export CRABSHELL_CERT_SHA256
-        echo "CrabShell anti-resign cert SHA-256: ${CRABSHELL_CERT_SHA256}" >> "$ABS_OUT/crabshell.log"
-    else
-        echo "CrabShell anti-resign: disabled (no cert hash)" >> "$ABS_OUT/crabshell.log"
-    fi
-    IFS=$'\n, ' read -r -a _cs_keep_class <<< "${CRABSHELL_KEEP_CLASS:-}"
-    IFS=$'\n, ' read -r -a _cs_keep_prefix <<< "${CRABSHELL_KEEP_PREFIX:-}"
-    IFS=$'\n, ' read -r -a _cs_keep_lib <<< "${CRABSHELL_KEEP_LIB:-}"
-    IFS=$'\n, ' read -r -a _cs_encrypt_asset <<< "${CRABSHELL_ENCRYPT_ASSET:-}"
-    for v in "${_cs_keep_class[@]}"; do [ -n "$v" ] && ARGS+=(--keep-class "$v"); done
-    for v in "${_cs_keep_prefix[@]}"; do [ -n "$v" ] && ARGS+=(--keep-prefix "$v"); done
-    for v in "${_cs_keep_lib[@]}"; do [ -n "$v" ] && ARGS+=(--keep-lib "$v"); done
-    for v in "${_cs_encrypt_asset[@]}"; do [ -n "$v" ] && ARGS+=(--encrypt-asset "$v"); done
-    if [ -n "${CRABSHELL_KEYSTORE:-}" ] && [ -n "${CRABSHELL_KS_PASS:-}" ]; then
-        ARGS+=(--keystore "$CRABSHELL_KEYSTORE" --ks-pass "$CRABSHELL_KS_PASS")
-        if [ -n "${CRABSHELL_KEY_ALIAS:-}" ]; then
-            ARGS+=(--key-alias "$CRABSHELL_KEY_ALIAS")
-        fi
-    else
-        ARGS+=(--no-sign)
-    fi
-
-    echo "CrabShell: $(python3 --version 2>&1 | tail -1)" >> "$ABS_OUT/crabshell.log"
-    if ! ( cd "$CRAB" && "${ARGS[@]}" ) >> "$ABS_OUT/crabshell.log" 2>&1; then
-        echo "CrabShell gagal memproses APK" >&2
-        tail -n 60 "$ABS_OUT/crabshell.log" >&2 || true
-        exit 1
-    fi
-    test -f "$ABS_OUT/result/protected.apk" || { echo "Output CrabShell tidak ditemukan" >&2; exit 1; }
     (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
     exit 0
 fi
