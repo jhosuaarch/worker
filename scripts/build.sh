@@ -57,6 +57,9 @@ print("CRABSHELL_KEEP_CLASS=" + shlex.quote(str(m.get("crabshell_keep_class", ""
 print("CRABSHELL_KEEP_PREFIX=" + shlex.quote(str(m.get("crabshell_keep_prefix", ""))))
 print("CRABSHELL_KEEP_LIB=" + shlex.quote(str(m.get("crabshell_keep_lib", ""))))
 print("CRABSHELL_ENCRYPT_ASSET=" + shlex.quote(str(m.get("crabshell_encrypt_asset", ""))))
+print("OBFUSCAPK_TECHNIQUES=" + shlex.quote(str(m.get("obfuscapk_techniques", ""))))
+print("OBFUSCAPK_IGNORE_LIBS=" + boolean(m.get("obfuscapk_ignore_libs"), True))
+print("OBFUSCAPK_USE_AAPT2=" + boolean(m.get("obfuscapk_use_aapt2"), False))
 abis = m.get("abis") or ["arm64-v8a", "armeabi-v7a"]
 print("ABIS=" + shlex.quote(" ".join(str(a) for a in abis)))
 PY
@@ -272,6 +275,60 @@ if [ "${PROTECTION:-dex2c}" = "crabshell" ]; then
         exit 1
     fi
     test -f "$ABS_OUT/result/protected.apk" || { echo "Output CrabShell tidak ditemukan" >&2; exit 1; }
+    (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
+    exit 0
+fi
+
+if [ "${PROTECTION:-dex2c}" = "obfuscapk" ]; then
+    ABS_UPLOAD="$(cd "$UPLOAD" && pwd)"
+    ABS_OUT="$(cd "$OUT" && pwd)"
+    test -f "$ABS_UPLOAD/base.apk" || { echo "base.apk tidak ada di source" >&2; exit 1; }
+    command -v docker >/dev/null 2>&1 || { echo "Docker tidak tersedia di worker" >&2; exit 1; }
+    IMAGE="${OBFUSCAPK_IMAGE:-claudiugeorgiu/obfuscapk:latest}"
+    mkdir -p "$ABS_OUT/result" "$ABS_OUT/obf-work"
+    : > "$ABS_OUT/obfuscapk.log"
+
+    OBF_ORDER=(ClassRename MethodRename FieldRename ConstStringEncryption ResStringEncryption AssetEncryption LibEncryption CallIndirection Reflection AdvancedReflection ArithmeticBranch Goto MethodOverload Nop Reorder DebugRemoval RandomManifest)
+    declare -A OBF_SELECTED=()
+    IFS=$', \n\t' read -r -a _obf_requested <<< "${OBFUSCAPK_TECHNIQUES:-}"
+    for t in "${_obf_requested[@]}"; do
+        [ -n "$t" ] || continue
+        found=0
+        for valid in "${OBF_ORDER[@]}"; do
+            if [ "$t" = "$valid" ]; then found=1; break; fi
+        done
+        if [ "$found" -ne 1 ]; then
+            echo "Teknik Obfuscapk tidak dikenal: $t" >&2
+            exit 1
+        fi
+        OBF_SELECTED["$t"]=1
+    done
+    if [ "${#OBF_SELECTED[@]}" -eq 0 ]; then
+        echo "Pilih minimal satu teknik Obfuscapk" >&2
+        exit 1
+    fi
+
+    OBF_ARGS=(-w /workdir/obf-work -d /workdir/result/protected.apk)
+    if [ "${OBFUSCAPK_IGNORE_LIBS:-false}" = "true" ]; then OBF_ARGS+=(-i); fi
+    if [ "${OBFUSCAPK_USE_AAPT2:-false}" = "true" ]; then OBF_ARGS+=(--use-aapt2); fi
+    for t in "${OBF_ORDER[@]}"; do
+        if [ -n "${OBF_SELECTED[$t]:-}" ]; then OBF_ARGS+=(-o "$t"); fi
+    done
+    OBF_ARGS+=(-o Rebuild -o NewAlignment)
+    OBF_ARGS+=(/workdir/upload/base.apk)
+
+    echo "Obfuscapk: image=$IMAGE teknik=${OBFUSCAPK_TECHNIQUES:-}" >> "$ABS_OUT/obfuscapk.log"
+    if ! docker pull "$IMAGE" >> "$ABS_OUT/obfuscapk.log" 2>&1; then
+        echo "Gagal mengambil image Obfuscapk" >&2
+        tail -n 30 "$ABS_OUT/obfuscapk.log" >&2 || true
+        exit 1
+    fi
+    if ! docker run --rm -u "$(id -u):$(id -g)" -v "$ABS_OUT:/workdir" "$IMAGE" "${OBF_ARGS[@]}" >> "$ABS_OUT/obfuscapk.log" 2>&1; then
+        echo "Obfuscapk gagal memproses APK" >&2
+        tail -n 60 "$ABS_OUT/obfuscapk.log" >&2 || true
+        exit 1
+    fi
+    test -f "$ABS_OUT/result/protected.apk" || { echo "Output Obfuscapk tidak ditemukan" >&2; tail -n 30 "$ABS_OUT/obfuscapk.log" >&2 || true; exit 1; }
     (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
     exit 0
 fi
