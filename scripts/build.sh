@@ -282,6 +282,41 @@ if [ "${PROTECTION:-dex2c}" = "obfuscapk" ]; then
     exit 0
 fi
 
+if [ "${PROTECTION:-dex2c}" = "secshell" ]; then
+    ABS_UPLOAD="$(cd "$UPLOAD" && pwd)"
+    ABS_OUT="$(cd "$OUT" && pwd)"
+    test -f "$ABS_UPLOAD/base.apk" || { echo "base.apk tidak ada di source" >&2; exit 1; }
+    SEC_DIR="$SCRIPT_DIR/../secshell"
+    test -f "$SEC_DIR/pack.py" || { echo "Packer SecShell tidak tersedia di worker" >&2; exit 1; }
+    command -v java >/dev/null 2>&1 || { echo "Java tidak tersedia di worker" >&2; exit 1; }
+    command -v javac >/dev/null 2>&1 || { echo "javac tidak tersedia di worker" >&2; exit 1; }
+    mkdir -p "$ABS_OUT/result"
+    : > "$ABS_OUT/secshell.log"
+    echo "SecShell: memulai packing (eksperimental)..."
+    if ! python3 "$SEC_DIR/pack.py" "$ABS_UPLOAD/base.apk" "$ABS_OUT/result/protected.apk" "$ABS_OUT/secshell-work" >> "$ABS_OUT/secshell.log" 2>&1; then
+        echo "SecShell gagal memproses APK" >&2
+        tail -n 60 "$ABS_OUT/secshell.log" >&2 || true
+        exit 1
+    fi
+    test -f "$ABS_OUT/result/protected.apk" || { echo "Output SecShell tidak ditemukan" >&2; tail -n 30 "$ABS_OUT/secshell.log" >&2 || true; exit 1; }
+    ALIGN="$(command -v zipalign || true)"
+    if [ -z "$ALIGN" ] && [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/build-tools" ]; then
+        ALIGN="$(find "$ANDROID_HOME/build-tools" -name zipalign -type f 2>/dev/null | sort -V | tail -n1)"
+    fi
+    if [ -n "$ALIGN" ]; then
+        "$ALIGN" -f -p 4 "$ABS_OUT/result/protected.apk" "$ABS_OUT/result/protected-aligned.apk" || {
+            echo "Gagal zipalign SecShell" >&2
+            exit 1
+        }
+        mv "$ABS_OUT/result/protected-aligned.apk" "$ABS_OUT/result/protected.apk"
+    else
+        echo "zipalign tidak ditemukan, output SecShell belum selaras" >&2
+    fi
+    echo "SecShell: selesai"
+    (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
+    exit 0
+fi
+
 test -d "$BUNDLE" || { echo "Bundle NDK tidak ditemukan: $BUNDLE" >&2; exit 1; }
 
 [[ "$LIBRARY_NAME" =~ ^[A-Za-z_][A-Za-z0-9_]{0,63}$ ]] || { echo "Nama library tidak valid" >&2; exit 1; }
