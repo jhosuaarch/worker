@@ -153,14 +153,74 @@ class DexObfuscator:
         if res.returncode != 0:
             raise RuntimeError("SmaliTool %s gagal: %s" % (command, (res.stdout or "")[-4000:]))
 
-    def _helper(self, smali_root, rng):
+    def _helper(self, smali_root, rng, mode="xor"):
         pkg = "sv4" + rng.randrange(0x10000, 0xfffff).to_bytes(4, "big").hex()
         cls = "H" + rng.randrange(0x100000, 0xffffff).to_bytes(4, "big").hex()
         desc = "L%s/%s;" % (pkg, cls)
         key = rng.randrange(1, 0x7fff)
         path = os.path.join(smali_root, pkg, cls + ".smali")
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        body = """.class public final %(desc)s
+        if mode == "aes":
+            aes_key = bytes(rng.randrange(0, 256) for _ in range(16))
+            aes_iv = bytes(rng.randrange(0, 256) for _ in range(16))
+            key_bytes = " ".join(str((b if b < 128 else b - 256)) + "t" for b in aes_key)
+            iv_bytes = " ".join(str((b if b < 128 else b - 256)) + "t" for b in aes_iv)
+            body = """.class public final %(desc)s
+.super Ljava/lang/Object;
+.source "H.java"
+
+.method private constructor <init>()V
+    .locals 0
+    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+    return-void
+.end method
+
+.method public static d(Ljava/lang/String;)Ljava/lang/String;
+    .locals 8
+    :try_start_0
+    const/4 v0, 0x0
+    invoke-static {p0, v0}, Landroid/util/Base64;->decode(Ljava/lang/String;I)[B
+    move-result-object v0
+    const-string v1, "AES/CBC/PKCS5Padding"
+    invoke-static {v1}, Ljavax/crypto/Cipher;->getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;
+    move-result-object v1
+    new-instance v2, Ljavax/crypto/spec/SecretKeySpec;
+    const/16 v3, 0x10
+    new-array v4, v3, [B
+    fill-array-data v4, :array_0
+    const-string v5, "AES"
+    invoke-direct {v2, v4, v5}, Ljavax/crypto/spec/SecretKeySpec;-><init>([BLjava/lang/String;)V
+    new-instance v4, Ljavax/crypto/spec/IvParameterSpec;
+    new-array v3, v3, [B
+    fill-array-data v3, :array_1
+    invoke-direct {v4, v3}, Ljavax/crypto/spec/IvParameterSpec;-><init>([B)V
+    const/4 v3, 0x2
+    invoke-virtual {v1, v3, v2, v4}, Ljavax/crypto/Cipher;->init(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V
+    invoke-virtual {v1, v0}, Ljavax/crypto/Cipher;->doFinal([B)[B
+    move-result-object v0
+    new-instance v1, Ljava/lang/String;
+    const-string v2, "UTF-8"
+    invoke-direct {v1, v0, v2}, Ljava/lang/String;-><init>([BLjava/lang/String;)V
+    :try_end_0
+    .catch Ljava/lang/Exception; {:try_start_0 .. :try_end_0} :catch_0
+    return-object v1
+    :catch_0
+    move-exception v0
+    return-object p0
+
+    :array_0
+    .array-data 1
+        %(key_bytes)s
+    .end array-data
+
+    :array_1
+    .array-data 1
+        %(iv_bytes)s
+    .end array-data
+.end method
+""" % {"desc": desc, "key_bytes": key_bytes, "iv_bytes": iv_bytes}
+        else:
+            body = """.class public final %(desc)s
 .super Ljava/lang/Object;
 .source "H.java"
 
@@ -197,9 +257,25 @@ class DexObfuscator:
             fh.write(body)
         return desc, key
 
-    def _encrypt_string(self, value, key):
+    def _encrypt_string(self, value, key, mode="xor", aes_key=None, aes_iv=None):
         if len(value) > 4096 or any(ord(c) > 0xffff for c in value):
             return None
+        if mode == "aes":
+            try:
+                import base64
+                data = value.encode("utf-8")
+                pad_len = 16 - (len(data) % 16)
+                data = data + bytes([pad_len]) * pad_len
+                try:
+                    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                    enc = Cipher(algorithms.AES(aes_key), modes.CBC(aes_iv)).encryptor()
+                    ct = enc.update(data) + enc.finalize()
+                except Exception:
+                    from Crypto.Cipher import AES
+                    ct = AES.new(aes_key, AES.MODE_CBC, aes_iv).encrypt(data)
+                return base64.b64encode(ct).decode("ascii")
+            except Exception:
+                return None
         enc = ''.join(chr((ord(c) ^ key ^ (i & 0xffff)) & 0xffff)
                       for i, c in enumerate(value))
         return enc
@@ -212,6 +288,9 @@ class DexObfuscator:
         out = [method_line]
         wrappers = []
         wrapper_names = set()
+        enc_mode = options.get("string_mode", "xor")
+        aes_key = options.get("aes_key")
+        aes_iv = options.get("aes_iv")
         for line in block[1:]:
             if (options["strings"] and self.total_strings < 1200 and
                     self.dex_strings < self.dex_string_cap):
@@ -219,7 +298,7 @@ class DexObfuscator:
                 if m and helper:
                     indent, reg, raw = m.groups()
                     value = _unescape_smali(raw)
-                    enc = self._encrypt_string(value, key) if value is not None else None
+                    enc = self._encrypt_string(value, key, enc_mode, aes_key, aes_iv) if value is not None else None
                     if enc is not None:
                         out.append('%sconst-string/jumbo %s, "%s"' % (indent, reg, _escape_smali(enc)))
                         out.append('%sinvoke-static/range {%s .. %s}, %s->d(Ljava/lang/String;)Ljava/lang/String;' % (indent, reg, reg, helper))
@@ -511,7 +590,7 @@ class DexObfuscator:
                 fh.write("\n".join(out) + "\n")
         self.log("Rename member privat: method=%d field=%d" % (len(methods), len(fields)))
 
-    def obfuscate(self, dex_path, out_path, tag, strings=True, flow=True, callsite=True, rename=False, rename_scope=""):
+    def obfuscate(self, dex_path, out_path, tag, strings=True, flow=True, callsite=True, rename=False, rename_scope="", string_mode="xor"):
         root = os.path.join(self.work, "obf_" + re.sub(r'[^A-Za-z0-9_.-]', '_', tag))
         if os.path.exists(root):
             shutil.rmtree(root)
@@ -533,16 +612,21 @@ class DexObfuscator:
         self.dex_wrappers = 0
         self.dex_wrapper_cap = 0
         self.dex_string_cap = 0
+        enc_mode = (string_mode or "xor").lower().strip()
+        if enc_mode not in ("xor", "aes"):
+            enc_mode = "xor"
+        aes_key = bytes(rng.randrange(0, 256) for _ in range(16)) if enc_mode == "aes" else None
+        aes_iv = bytes(rng.randrange(0, 256) for _ in range(16)) if enc_mode == "aes" else None
+        options = {"strings": strings, "callsite": callsite, "string_mode": enc_mode, "aes_key": aes_key, "aes_iv": aes_iv}
         if strings or callsite:
             # Method/proto/type indices are 16-bit; never overflow a near-full dex.
             method_room = max(0, 65536 - method_ids)
             proto_room = max(0, 65536 - proto_ids)
             if method_room >= 2 and proto_room > 0 and type_ids < 65536:
-                helper, key = self._helper(smali_root, rng)
+                helper, key = self._helper(smali_root, rng, enc_mode)
                 self.dex_wrapper_cap = min(500 - self.total_wrappers,
                                            method_room - 2, max(0, proto_room - 2))
                 self.dex_string_cap = max(0, 1200 - self.total_strings)
-        options = {"strings": strings, "callsite": callsite}
         remaining = [80]
         for dirpath, _dirs, files in os.walk(smali_root):
             for fn in files:

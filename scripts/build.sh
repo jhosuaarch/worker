@@ -73,6 +73,7 @@ print("DEX_STRING=" + boolean(m.get("dex_string_encryption"), True))
 print("DEX_CONTROL_FLOW=" + boolean(m.get("dex_control_flow"), True))
 print("DEX_RENAME=" + boolean(m.get("dex_rename_members"), True))
 print("DEX_RENAME_PACKAGE=" + shlex.quote(str(m.get("dex_rename_package", "")).strip()))
+print("DEX_STRING_MODE=" + shlex.quote(str(m.get("dex_string_mode", "xor")).strip().lower() or "xor"))
 abis = m.get("abis") or ["arm64-v8a", "armeabi-v7a"]
 print("ABIS=" + shlex.quote(" ".join(str(a) for a in abis)))
 PY
@@ -263,7 +264,7 @@ if [ "${PROTECTION:-dex2c}" = "dex_obf" ]; then
     echo "Dex Obfuscator: string=$DEX_STRING flow=$DEX_CONTROL_FLOW rename=$DEX_RENAME" >> "$ABS_OUT/java_obf.log"
     if ! python3 "$JAVA_OBF_DIR/obfuscate_dex.py" \
             "$ABS_UPLOAD/base.dex" "$ABS_OUT/result/protected.dex" "$ABS_OUT/java-obf-work" \
-            "$DEX_STRING" "$DEX_CONTROL_FLOW" "$DEX_RENAME" "$DEX_RENAME_PACKAGE" \
+            "$DEX_STRING" "$DEX_CONTROL_FLOW" "$DEX_RENAME" "$DEX_RENAME_PACKAGE" "$DEX_STRING_MODE" \
             >> "$ABS_OUT/java_obf.log" 2>&1; then
         echo "Dex Obfuscator gagal memproses DEX" >&2
         tail -n 60 "$ABS_OUT/java_obf.log" >&2 || true

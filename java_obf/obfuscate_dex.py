@@ -15,14 +15,15 @@ def enabled(value):
 
 
 def main():
-    if len(sys.argv) not in (7, 8):
-        log("usage: obfuscate_dex.py input.dex output.dex work_dir strings flow rename [rename_package]")
+    if len(sys.argv) not in (7, 8, 9):
+        log("usage: obfuscate_dex.py input.dex output.dex work_dir strings flow rename [rename_package] [string_mode]")
         return 2
     dex_path, out_path, work_dir = sys.argv[1:4]
     do_strings = enabled(sys.argv[4])
     do_flow = enabled(sys.argv[5])
     do_rename = enabled(sys.argv[6])
-    rename_package = sys.argv[7].strip() if len(sys.argv) == 8 else ""
+    rename_package = sys.argv[7].strip() if len(sys.argv) >= 8 else ""
+    string_mode = sys.argv[8].strip().lower() if len(sys.argv) >= 9 else "xor"
 
     with open(dex_path, "rb") as fh:
         if fh.read(4) != b"dex\n":
@@ -58,6 +59,7 @@ def main():
         callsite=False,
         rename=do_rename,
         rename_scope=rename_package,
+        string_mode=string_mode,
     )
     if not os.path.isfile(out_path) or os.path.getsize(out_path) < 112:
         log("ERROR: output DEX tidak ditemukan")
