@@ -230,17 +230,15 @@ class DexObfuscator:
     return-void
 .end method
 
-.method public static d(Ljava/lang/String;)Ljava/lang/String;
+.method public static d([I)Ljava/lang/String;
     .locals 5
+    array-length v1, p0
     new-instance v0, Ljava/lang/StringBuilder;
-    invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
-    invoke-virtual {p0}, Ljava/lang/String;->length()I
-    move-result v1
+    invoke-direct {v0, v1}, Ljava/lang/StringBuilder;-><init>(I)V
     const/4 v2, 0x0
     :goto_0
     if-ge v2, v1, :cond_0
-    invoke-virtual {p0, v2}, Ljava/lang/String;->charAt(I)C
-    move-result v3
+    aget v3, p0, v2
     xor-int/2addr v3, v2
     xor-int/lit16 v3, v3, 0x%(key)x
     int-to-char v3, v3
@@ -276,9 +274,7 @@ class DexObfuscator:
                 return base64.b64encode(ct).decode("ascii")
             except Exception:
                 return None
-        enc = ''.join(chr((ord(c) ^ key ^ (i & 0xffff)) & 0xffff)
-                      for i, c in enumerate(value))
-        return enc
+        return [(ord(c) ^ key ^ (i & 0xffff)) & 0xffff for i, c in enumerate(value)]
 
     def _transform_method(self, block, caller, helper, key, rng, options):
         method_line = block[0]
@@ -291,6 +287,7 @@ class DexObfuscator:
         enc_mode = options.get("string_mode", "xor")
         aes_key = options.get("aes_key")
         aes_iv = options.get("aes_iv")
+        payloads = []
         for line in block[1:]:
             if (options["strings"] and self.total_strings < 1200 and
                     self.dex_strings < self.dex_string_cap):
@@ -300,9 +297,19 @@ class DexObfuscator:
                     value = _unescape_smali(raw)
                     enc = self._encrypt_string(value, key, enc_mode, aes_key, aes_iv) if value is not None else None
                     if enc is not None:
-                        out.append('%sconst-string/jumbo %s, "%s"' % (indent, reg, _escape_smali(enc)))
-                        out.append('%sinvoke-static/range {%s .. %s}, %s->d(Ljava/lang/String;)Ljava/lang/String;' % (indent, reg, reg, helper))
-                        out.append('%smove-result-object %s' % (indent, reg))
+                        if enc_mode == "aes":
+                            out.append('%sconst-string/jumbo %s, "%s"' % (indent, reg, _escape_smali(enc)))
+                            out.append('%sinvoke-static/range {%s .. %s}, %s->d(Ljava/lang/String;)Ljava/lang/String;' % (indent, reg, reg, helper))
+                            out.append('%smove-result-object %s' % (indent, reg))
+                        else:
+                            n = len(enc)
+                            arr_label = "enc_%d" % (self.total_strings)
+                            out.append('%sconst/16 %s, 0x%x' % (indent, reg, n))
+                            out.append('%snew-array %s, %s, [I' % (indent, reg, reg))
+                            out.append('%sfill-array-data %s, :%s' % (indent, reg, arr_label))
+                            out.append('%sinvoke-static {%s}, %s->d([I)Ljava/lang/String;' % (indent, reg, helper))
+                            out.append('%smove-result-object %s' % (indent, reg))
+                            payloads.append((arr_label, enc))
                         self.total_strings += 1
                         self.dex_strings += 1
                         continue
@@ -354,11 +361,21 @@ class DexObfuscator:
                                 self.dex_wrappers += 1
                                 continue
             out.append(line)
+        # out already includes .end method (appended in loop)
+        end_line = out.pop() if out and out[-1].strip() == ".end method" else ".end method"
         if wrappers:
             while out and out[-1].strip() == "":
                 out.pop()
             out.extend(wrappers)
             out.append("")
+        if payloads:
+            for label, values in payloads:
+                out.append('    :%s' % label)
+                out.append('    .array-data 4')
+                for v in values:
+                    out.append('        0x%x' % (v & 0xffffffff))
+                out.append('    .end array-data')
+        out.append(end_line)
         return out
 
     def _control_flow(self, block, rng, remaining):
