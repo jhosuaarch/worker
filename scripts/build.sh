@@ -58,8 +58,9 @@ if raw_protection == "java_obf":
         selected += ["ConstStringEncryption", "ResStringEncryption"]
     if boolean(m.get("java_control_flow"), True):
         selected += ["ArithmeticBranch", "Goto", "Reorder", "Nop"]
-    if boolean(m.get("java_rename_members"), True):
-        selected += ["MethodRename", "FieldRename"]
+    # MethodRename/FieldRename tidak dipakai: Obfuscapk memproses tiap dex
+    # secara terpisah sehingga referensi lintas-dex (multidex, Kotlin stdlib)
+    # tidak ikut ter-rename dan aplikasi crash (NoSuchMethodError).
     techniques = ",".join(selected)
 print("OBFUSCAPK_TECHNIQUES=" + shlex.quote(techniques))
 print("OBFUSCAPK_IGNORE_LIBS=" + boolean(m.get("obfuscapk_ignore_libs"), True))
