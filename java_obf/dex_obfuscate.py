@@ -329,7 +329,7 @@ class DexObfuscator:
                             out.append('%sconst/16 %s, 0x%x' % (indent, reg, n))
                             out.append('%snew-array %s, %s, [I' % (indent, reg, reg))
                             out.append('%sfill-array-data %s, :%s' % (indent, reg, arr_label))
-                            out.append('%sinvoke-static {%s}, %s->d([I)Ljava/lang/String;' % (indent, reg, helper))
+                            out.append('%sinvoke-static/range {%s .. %s}, %s->d([I)Ljava/lang/String;' % (indent, reg, reg, helper))
                             out.append('%smove-result-object %s' % (indent, reg))
                             payloads.append((arr_label, enc))
                         self.total_strings += 1
