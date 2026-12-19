@@ -69,6 +69,10 @@ print("JAVA_STRING=" + boolean(m.get("java_string_encryption"), True))
 print("JAVA_CONTROL_FLOW=" + boolean(m.get("java_control_flow"), True))
 print("JAVA_RENAME=" + boolean(m.get("java_rename_members"), True))
 print("JAVA_RENAME_PACKAGE=" + shlex.quote(str(m.get("java_rename_package", "")).strip()))
+print("DEX_STRING=" + boolean(m.get("dex_string_encryption"), True))
+print("DEX_CONTROL_FLOW=" + boolean(m.get("dex_control_flow"), True))
+print("DEX_RENAME=" + boolean(m.get("dex_rename_members"), True))
+print("DEX_RENAME_PACKAGE=" + shlex.quote(str(m.get("dex_rename_package", "")).strip()))
 abis = m.get("abis") or ["arm64-v8a", "armeabi-v7a"]
 print("ABIS=" + shlex.quote(" ".join(str(a) for a in abis)))
 PY
@@ -78,6 +82,7 @@ case "${PROTECTION:-dex2c}" in
     dpt) ENGINE_LABEL="Shell V1" ;;
     shell_v2|shellv2) ENGINE_LABEL="Shell V2" ;;
     resguard) ENGINE_LABEL="ResGuard" ;;
+    dex_obf) ENGINE_LABEL="Dex Obfuscator" ;;
     obfuscapk) ENGINE_LABEL="Java Obfuscator" ;;
     none) ENGINE_LABEL="Tanpa proteksi" ;;
     *) ENGINE_LABEL="${PROTECTION:-dex2c}" ;;
@@ -241,6 +246,30 @@ if [ "${PROTECTION:-dex2c}" = "resguard" ]; then
         exit 1
     fi
     test -f "$ABS_OUT/result/protected.apk" || { echo "Output ResGuard tidak ditemukan" >&2; exit 1; }
+    (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
+    exit 0
+fi
+
+if [ "${PROTECTION:-dex2c}" = "dex_obf" ]; then
+    ABS_UPLOAD="$(cd "$UPLOAD" && pwd)"
+    ABS_OUT="$(cd "$OUT" && pwd)"
+    test -f "$ABS_UPLOAD/base.dex" || { echo "base.dex tidak ada di source" >&2; exit 1; }
+    JAVA_OBF_DIR="$SCRIPT_DIR/../java_obf"
+    test -f "$JAVA_OBF_DIR/obfuscate_dex.py" || { echo "Dex Obfuscator tidak tersedia di worker" >&2; exit 1; }
+    command -v java >/dev/null 2>&1 || { echo "Java tidak tersedia di worker" >&2; exit 1; }
+    command -v javac >/dev/null 2>&1 || { echo "javac tidak tersedia di worker" >&2; exit 1; }
+    mkdir -p "$ABS_OUT/result" "$ABS_OUT/java-obf-work"
+    : > "$ABS_OUT/java_obf.log"
+    echo "Dex Obfuscator: string=$DEX_STRING flow=$DEX_CONTROL_FLOW rename=$DEX_RENAME" >> "$ABS_OUT/java_obf.log"
+    if ! python3 "$JAVA_OBF_DIR/obfuscate_dex.py" \
+            "$ABS_UPLOAD/base.dex" "$ABS_OUT/result/protected.dex" "$ABS_OUT/java-obf-work" \
+            "$DEX_STRING" "$DEX_CONTROL_FLOW" "$DEX_RENAME" "$DEX_RENAME_PACKAGE" \
+            >> "$ABS_OUT/java_obf.log" 2>&1; then
+        echo "Dex Obfuscator gagal memproses DEX" >&2
+        tail -n 60 "$ABS_OUT/java_obf.log" >&2 || true
+        exit 1
+    fi
+    test -f "$ABS_OUT/result/protected.dex" || { echo "Output Dex Obfuscator tidak ditemukan" >&2; tail -n 30 "$ABS_OUT/java_obf.log" >&2 || true; exit 1; }
     (cd "$ABS_OUT/result" && zip -qr ../result.zip .)
     exit 0
 fi
