@@ -289,8 +289,7 @@ class DexObfuscator:
         aes_iv = options.get("aes_iv")
         payloads = []
         for line in block[1:]:
-            if (options["strings"] and self.total_strings < 1200 and
-                    self.dex_strings < self.dex_string_cap):
+            if (options["strings"] and self.dex_strings < self.dex_string_cap):
                 m = CONST_RE.match(line)
                 if m and helper:
                     indent, reg, raw = m.groups()
@@ -643,7 +642,7 @@ class DexObfuscator:
                 helper, key = self._helper(smali_root, rng, enc_mode)
                 self.dex_wrapper_cap = min(500 - self.total_wrappers,
                                            method_room - 2, max(0, proto_room - 2))
-                self.dex_string_cap = max(0, 1200 - self.total_strings)
+                self.dex_string_cap = 10**9 if strings else 0
         remaining = [80]
         for dirpath, _dirs, files in os.walk(smali_root):
             for fn in files:
