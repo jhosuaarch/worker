@@ -7,6 +7,7 @@ import struct
 import subprocess
 
 CONST_RE = re.compile(r'^(\s*)const-string(?:/jumbo)?\s+([vp]\d+)\s*,\s*"((?:[^"\\]|\\.)*)"\s*$')
+FIELD_LIT_RE = re.compile(r'^(\s*)\.field\s+(.+?)\s*=\s*"((?:[^"\\]|\\.)*)"\s*$')
 INVOKE_RE = re.compile(
     r'^(\s*)invoke-(virtual|static|interface|direct)(/range)?\s+\{([^}]*)\}\s*,\s*'
     r'(L[^;]+;)->([^(\s]+)(\([^)]*\)\S+)\s*$'
@@ -150,6 +151,9 @@ class DexObfuscator:
         self.dex_wrappers = 0
         self.dex_string_cap = 0
         self.dex_wrapper_cap = 0
+        self.dex_extra_methods = 0
+        self.dex_extra_method_cap = 0
+        self.field_seq = 0
 
     def _smali(self, command, src, dst):
         res = subprocess.run(
@@ -326,7 +330,8 @@ class DexObfuscator:
                         self.dex_strings += 1
                         continue
             if (options["callsite"] and self.total_wrappers < 500 and
-                    self.dex_wrappers < self.dex_wrapper_cap):
+                    self.dex_wrappers < self.dex_wrapper_cap and
+                    self.dex_extra_methods < self.dex_extra_method_cap):
                 m = INVOKE_RE.match(line)
                 if m and helper:
                     indent, kind, rng_suffix, regs, target, name, proto = m.groups()
@@ -371,6 +376,7 @@ class DexObfuscator:
                                     indent, call_kind, regs, caller, wname, wdesc[1:wdesc.find(')')], ret))
                                 self.total_wrappers += 1
                                 self.dex_wrappers += 1
+                                self.dex_extra_methods += 1
                                 continue
             out.append(line)
         # out already includes .end method (appended in loop)
@@ -392,6 +398,123 @@ class DexObfuscator:
             out.extend(wrappers)
             out.append("")
         return out
+
+    def _transform_field(self, line, helper, key, rng, options):
+        m = FIELD_LIT_RE.match(line)
+        if not m or not helper or not options.get("strings"):
+            return line, None
+        if self.dex_strings >= self.dex_string_cap:
+            return line, None
+        indent, decl, raw = m.groups()
+        parsed = self._parse_field_def(".field " + decl.strip())
+        if not parsed:
+            return line, None
+        member, field_type, access = parsed
+        if field_type != "Ljava/lang/String;" or "static" not in access.split():
+            return line, None
+        value = _unescape_smali(raw)
+        if value is None:
+            return line, None
+        enc_mode = options.get("string_mode", "xor")
+        enc = self._encrypt_string(value, key, enc_mode, options.get("aes_key"), options.get("aes_iv"))
+        if enc is None:
+            return line, None
+        label = None
+        if enc_mode != "aes":
+            label = "fsv_%d" % self.field_seq
+            self.field_seq += 1
+        self.total_strings += 1
+        self.dex_strings += 1
+        return "%s.field %s" % (indent, decl.strip()), (member, field_type, enc, label)
+
+    def _field_init_code(self, owner, init, helper, options, indent):
+        member, field_type, enc, label = init
+        mode = options.get("string_mode", "xor")
+        if mode == "aes":
+            code = [
+                '%sconst-string/jumbo v0, "%s"' % (indent, _escape_smali(enc)),
+                '%sinvoke-static {v0}, %s->d(Ljava/lang/String;)Ljava/lang/String;' % (indent, helper),
+                '%smove-result-object v0' % indent,
+                '%ssput-object v0, %s->%s:%s' % (indent, owner, member, field_type),
+            ]
+            return code, None
+        code = [
+            '%sconst/16 v0, 0x%x' % (indent, len(enc)),
+            '%snew-array v0, v0, [I' % indent,
+            '%sfill-array-data v0, :%s' % (indent, label),
+            '%sinvoke-static {v0}, %s->d([I)Ljava/lang/String;' % (indent, helper),
+            '%smove-result-object v0' % indent,
+            '%ssput-object v0, %s->%s:%s' % (indent, owner, member, field_type),
+        ]
+        return code, (label, enc)
+
+    @staticmethod
+    def _field_payload_lines(payloads, indent):
+        lines = []
+        for label, enc in payloads:
+            lines.append('%s:%s' % (indent, label))
+            lines.append('%s.array-data 4' % indent)
+            for v in enc:
+                vv = int(v) & 0xffffffff
+                if vv >= 0x80000000:
+                    vv -= 0x100000000
+                lines.append('%s    %d' % (indent, vv))
+            lines.append('%s.end array-data' % indent)
+        return lines
+
+    def _inject_field_inits(self, block, pending, owner, helper, options):
+        locals_idx = -1
+        locals_n = 0
+        indent = "    "
+        for idx, line in enumerate(block):
+            m = LOCALS_RE.match(line)
+            if m:
+                locals_idx = idx
+                indent = m.group(1)
+                locals_n = int(m.group(2))
+                break
+        if locals_idx < 0:
+            block.insert(1, "    .locals 1")
+            block.insert(2, "    return-void")
+            locals_idx = 1
+            indent = "    "
+            locals_n = 1
+        code = []
+        payloads = []
+        for init in pending:
+            part, payload = self._field_init_code(owner, init, helper, options, indent)
+            code.extend(part)
+            if payload:
+                payloads.append(payload)
+        if locals_n < 1:
+            block[locals_idx] = "%s.locals 1" % indent
+        block[locals_idx + 1:locals_idx + 1] = code
+        if payloads:
+            end_idx = len(block)
+            for idx, ln in enumerate(block):
+                if idx > locals_idx and ln.strip() == ".end method":
+                    end_idx = idx
+                    break
+            block[end_idx:end_idx] = self._field_payload_lines(payloads, indent)
+        return block
+
+    def _new_clinit_block(self, pending, owner, helper, options):
+        code = []
+        payloads = []
+        for init in pending:
+            part, payload = self._field_init_code(owner, init, helper, options, "    ")
+            code.extend(part)
+            if payload:
+                payloads.append(payload)
+        block = [
+            ".method static constructor <clinit>()V",
+            "    .locals 1",
+        ]
+        block.extend(code)
+        block.append("    return-void")
+        block.extend(self._field_payload_lines(payloads, "    "))
+        block.append(".end method")
+        return block
 
     def _control_flow(self, block, rng, remaining):
         if remaining[0] <= 0 or len(block) > 12000:
@@ -841,12 +964,16 @@ class DexObfuscator:
         self.dex_wrappers = 0
         self.dex_wrapper_cap = 0
         self.dex_string_cap = 0
+        self.dex_extra_methods = 0
+        self.dex_extra_method_cap = 0
+        self.field_seq = 0
         enc_mode = (string_mode or "xor").lower().strip()
         if enc_mode not in ("xor", "aes"):
             enc_mode = "xor"
         aes_key = bytes(rng.randrange(0, 256) for _ in range(16)) if enc_mode == "aes" else None
         aes_iv = bytes(rng.randrange(0, 256) for _ in range(16)) if enc_mode == "aes" else None
-        options = {"strings": strings, "callsite": callsite, "string_mode": enc_mode, "aes_key": aes_key, "aes_iv": aes_iv}
+        options = {"strings": strings, "callsite": callsite, "string_mode": enc_mode,
+                   "aes_key": aes_key, "aes_iv": aes_iv}
         if strings or callsite:
             # Method/proto/type indices are 16-bit; never overflow a near-full dex.
             method_room = max(0, 65536 - method_ids)
@@ -855,48 +982,87 @@ class DexObfuscator:
                 helper, key = self._helper(smali_root, rng, enc_mode)
                 self.dex_wrapper_cap = min(500 - self.total_wrappers,
                                            method_room - 2, max(0, proto_room - 2))
+                self.dex_extra_method_cap = max(0, method_room - 2)
                 self.dex_string_cap = 10**9 if strings else 0
         remaining = [500000]
-        for dirpath, _dirs, files in os.walk(smali_root):
-            for fn in files:
-                if not fn.endswith(".smali"):
-                    continue
-                path = os.path.join(dirpath, fn)
-                if helper and path.endswith(os.sep + helper[1:-1].replace('/', os.sep) + ".smali"):
-                    continue
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    lines = fh.read().splitlines()
-                caller = None
-                for line in lines:
-                    if line.startswith(".class "):
-                        m = re.search(r'(L[^;\s]+;)', line)
-                        if m:
-                            caller = m.group(1)
-                        break
-                if not caller:
-                    continue
-                out = []
-                i = 0
-                while i < len(lines):
-                    line = lines[i]
-                    if METHOD_RE.match(line):
-                        j = i + 1
-                        while j < len(lines) and not lines[j].strip().startswith(".end method"):
-                            j += 1
-                        if j >= len(lines):
-                            out.extend(lines[i:])
+        if helper and (strings or callsite):
+            skip = os.sep + helper[1:-1].replace('/', os.sep) + ".smali"
+            for dirpath, _dirs, files in os.walk(smali_root):
+                for fn in files:
+                    if not fn.endswith(".smali"):
+                        continue
+                    path = os.path.join(dirpath, fn)
+                    if path.endswith(skip):
+                        continue
+                    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                        lines = fh.read().splitlines()
+                    caller = None
+                    for line in lines:
+                        if line.startswith(".class "):
+                            m = re.search(r'(L[^;\s]+;)', line)
+                            if m:
+                                caller = m.group(1)
                             break
-                        block = lines[i:j + 1]
-                        block = self._transform_method(block, caller, helper, key, rng, options)
-                        if flow:
-                            block = self._control_flow(block, rng, remaining)
-                        out.extend(block)
-                        i = j + 1
-                    else:
-                        out.append(line)
-                        i += 1
-                with open(path, "w", encoding="utf-8") as fh:
-                    fh.write("\n".join(out) + "\n")
+                    if not caller:
+                        continue
+                    has_clinit = False
+                    for line in lines:
+                        if METHOD_RE.match(line):
+                            m_name, m_proto, _acc = self._parse_method_def(line)
+                            if m_name == "<clinit>" and m_proto == "()V":
+                                has_clinit = True
+                                break
+                    can_new_clinit = (not has_clinit and
+                                      self.dex_extra_methods < self.dex_extra_method_cap)
+                    transformed = []
+                    field_inits = []
+                    for line in lines:
+                        new_line, field_init = self._transform_field(line, helper, key, rng, options)
+                        if field_init is not None and not has_clinit and not can_new_clinit:
+                            transformed.append(line)
+                            continue
+                        if field_init is not None:
+                            field_inits.append(field_init)
+                        transformed.append(new_line)
+                    out = []
+                    injected_clinit = False
+                    i = 0
+                    total = len(transformed)
+                    while i < total:
+                        line = transformed[i]
+                        if METHOD_RE.match(line):
+                            j = i + 1
+                            while j < total and not transformed[j].strip().startswith(".end method"):
+                                j += 1
+                            if j >= total:
+                                out.extend(transformed[i:])
+                                break
+                            block = transformed[i:j + 1]
+                            block = self._transform_method(block, caller, helper, key, rng, options)
+                            if flow:
+                                block = self._control_flow(block, rng, remaining)
+                            m_name, m_proto, _acc = self._parse_method_def(line)
+                            if (m_name == "<clinit>" and m_proto == "()V"
+                                    and field_inits and not injected_clinit):
+                                block = self._inject_field_inits(block, field_inits, caller, helper, options)
+                                injected_clinit = True
+                            out.extend(block)
+                            i = j + 1
+                        else:
+                            out.append(line)
+                            i += 1
+                    if field_inits and not injected_clinit and can_new_clinit:
+                        insert_at = len(out)
+                        for idx, ln in enumerate(out):
+                            st = ln.strip()
+                            if st.startswith(".source") or st.startswith(".end class"):
+                                insert_at = idx
+                                break
+                        out[insert_at:insert_at] = self._new_clinit_block(
+                            field_inits, caller, helper, options)
+                        self.dex_extra_methods += 1
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write("\n".join(out) + "\n")
         backup = None
         if rename:
             backup = root + "_pre_rename"
