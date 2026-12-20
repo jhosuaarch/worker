@@ -230,29 +230,24 @@ class DexObfuscator:
     return-void
 .end method
 
-.method public static d(Ljava/lang/String;)Ljava/lang/String;
-    .locals 8
-    const-string v0, ","
-    invoke-virtual {p0, v0}, Ljava/lang/String;->split(Ljava/lang/String;)[Ljava/lang/String;
-    move-result-object v0
-    array-length v1, v0
-    new-instance v2, Ljava/lang/StringBuilder;
-    invoke-direct {v2, v1}, Ljava/lang/StringBuilder;-><init>(I)V
-    const/4 v3, 0x0
+.method public static d([I)Ljava/lang/String;
+    .locals 5
+    array-length v1, p0
+    new-instance v0, Ljava/lang/StringBuilder;
+    invoke-direct {v0, v1}, Ljava/lang/StringBuilder;-><init>(I)V
+    const/4 v2, 0x0
     :goto_0
-    if-ge v3, v1, :cond_0
-    aget-object v4, v0, v3
-    invoke-static {v4}, Ljava/lang/Integer;->parseInt(Ljava/lang/String;)I
-    move-result v4
-    xor-int/2addr v4, v3
-    const v5, 0x%(key)x
-    xor-int/2addr v4, v5
-    int-to-char v4, v4
-    invoke-virtual {v2, v4}, Ljava/lang/StringBuilder;->append(C)Ljava/lang/StringBuilder;
-    add-int/lit8 v3, v3, 0x1
+    if-ge v2, v1, :cond_0
+    aget v3, p0, v2
+    xor-int/2addr v3, v2
+    const v4, 0x%(key)x
+    xor-int/2addr v3, v4
+    int-to-char v3, v3
+    invoke-virtual {v0, v3}, Ljava/lang/StringBuilder;->append(C)Ljava/lang/StringBuilder;
+    add-int/lit8 v2, v2, 0x1
     goto :goto_0
     :cond_0
-    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+    invoke-virtual {v0}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
     move-result-object v0
     return-object v0
 .end method
@@ -306,10 +301,14 @@ class DexObfuscator:
                             out.append('%sinvoke-static/range {%s .. %s}, %s->d(Ljava/lang/String;)Ljava/lang/String;' % (indent, reg, reg, helper))
                             out.append('%smove-result-object %s' % (indent, reg))
                         else:
-                            payload = ",".join(str(v) for v in enc)
-                            out.append('%sconst-string/jumbo %s, "%s"' % (indent, reg, payload))
-                            out.append('%sinvoke-static/range {%s .. %s}, %s->d(Ljava/lang/String;)Ljava/lang/String;' % (indent, reg, reg, helper))
+                            n = len(enc)
+                            arr_label = "enc_%d_%d" % (self.total_strings, self.dex_strings)
+                            out.append('%sconst %s, 0x%x' % (indent, reg, n))
+                            out.append('%snew-array %s, %s, [I' % (indent, reg, reg))
+                            out.append('%sfill-array-data %s, :%s' % (indent, reg, arr_label))
+                            out.append('%sinvoke-static/range {%s .. %s}, %s->d([I)Ljava/lang/String;' % (indent, reg, reg, helper))
                             out.append('%smove-result-object %s' % (indent, reg))
+                            payloads.append((arr_label, enc))
                         self.total_strings += 1
                         self.dex_strings += 1
                         continue
@@ -363,13 +362,22 @@ class DexObfuscator:
             out.append(line)
         # out already includes .end method (appended in loop)
         end_line = out.pop() if out and out[-1].strip() == ".end method" else ".end method"
+        if payloads:
+            for label, values in payloads:
+                out.append('    :%s' % label)
+                out.append('    .array-data 4')
+                for v in values:
+                    vv = int(v) & 0xffffffff
+                    if vv >= 0x80000000:
+                        vv -= 0x100000000
+                    out.append('        %d' % vv)
+                out.append('    .end array-data')
+        out.append(end_line)
         if wrappers:
             while out and out[-1].strip() == "":
                 out.pop()
             out.extend(wrappers)
             out.append("")
-
-        out.append(end_line)
         return out
 
     def _control_flow(self, block, rng, remaining):
