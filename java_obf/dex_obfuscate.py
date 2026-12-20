@@ -288,6 +288,7 @@ class DexObfuscator:
         enc_mode = options.get("string_mode", "xor")
         aes_key = options.get("aes_key")
         aes_iv = options.get("aes_iv")
+        payloads = []
         for line in block[1:]:
             if (options["strings"] and self.dex_strings < self.dex_string_cap):
                 m = CONST_RE.match(line)
