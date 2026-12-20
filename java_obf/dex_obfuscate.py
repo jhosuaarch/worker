@@ -293,7 +293,6 @@ class DexObfuscator:
         enc_mode = options.get("string_mode", "xor")
         aes_key = options.get("aes_key")
         aes_iv = options.get("aes_iv")
-        payloads = []
         for line in block[1:]:
             if (options["strings"] and self.dex_strings < self.dex_string_cap):
                 m = CONST_RE.match(line)
@@ -307,14 +306,10 @@ class DexObfuscator:
                             out.append('%sinvoke-static/range {%s .. %s}, %s->d(Ljava/lang/String;)Ljava/lang/String;' % (indent, reg, reg, helper))
                             out.append('%smove-result-object %s' % (indent, reg))
                         else:
-                            n = len(enc)
-                            arr_label = "enc_%d_%d" % (self.total_strings, self.dex_strings)
-                            out.append('%sconst %s, 0x%x' % (indent, reg, n & 0xffff))
-                            out.append('%snew-array %s, %s, [I' % (indent, reg, reg))
-                            out.append('%sfill-array-data %s, :%s' % (indent, reg, arr_label))
-                            out.append('%sinvoke-static/range {%s .. %s}, %s->d([I)Ljava/lang/String;' % (indent, reg, reg, helper))
+                            payload = ",".join(str(v) for v in enc)
+                            out.append('%sconst-string/jumbo %s, "%s"' % (indent, reg, payload))
+                            out.append('%sinvoke-static/range {%s .. %s}, %s->d(Ljava/lang/String;)Ljava/lang/String;' % (indent, reg, reg, helper))
                             out.append('%smove-result-object %s' % (indent, reg))
-                            payloads.append((arr_label, enc))
                         self.total_strings += 1
                         self.dex_strings += 1
                         continue
@@ -373,13 +368,7 @@ class DexObfuscator:
                 out.pop()
             out.extend(wrappers)
             out.append("")
-        if payloads:
-            for label, values in payloads:
-                out.append('    :%s' % label)
-                out.append('    .array-data 4')
-                for v in values:
-                    out.append('        0x%x' % (v & 0xffffffff))
-                out.append('    .end array-data')
+
         out.append(end_line)
         return out
 
