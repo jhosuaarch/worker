@@ -13,6 +13,12 @@ INVOKE_RE = re.compile(
 )
 METHOD_RE = re.compile(r'^\s*\.method\s+(.*)$')
 LOCALS_RE = re.compile(r'^(\s*)\.locals\s+(\d+)\s*$')
+REGISTERS_RE = re.compile(r'^(\s*)\.registers\s+(\d+)\s*$')
+IF_RE = re.compile(r'^(\s*)if-(eqz|nez|ltz|gez|gtz|lez|eq|ne|lt|ge|gt|le)\s+(.+?)\s*,\s*(:[A-Za-z0-9_$]+)\s*$')
+IF_INVERSE = {
+    'eqz': 'nez', 'nez': 'eqz', 'ltz': 'gez', 'gez': 'ltz', 'gtz': 'lez', 'lez': 'gtz',
+    'eq': 'ne', 'ne': 'eq', 'lt': 'ge', 'ge': 'lt', 'gt': 'le', 'le': 'gt',
+}
 
 
 def _unescape_smali(value):
@@ -388,50 +394,7 @@ class DexObfuscator:
         return out
 
     def _control_flow(self, block, rng, remaining):
-        if remaining[0] <= 0:
-            return block
-        out = [block[0]]
-        locals_line = None
-        locals_idx = -1
-        insert_at = -1
-        ann_depth = 0
-        i = 1
-        while i < len(block):
-            line = block[i]
-            stripped = line.strip()
-            if stripped == ".end method":
-                break
-            if ann_depth > 0:
-                if stripped.startswith(".annotation") or stripped.startswith(".subannotation"):
-                    ann_depth += 1
-                elif stripped.startswith(".end annotation") or stripped.startswith(".end subannotation"):
-                    ann_depth -= 1
-                    if ann_depth == 0:
-                        insert_at = i
-                i += 1
-                continue
-            if stripped.startswith(".annotation") or stripped.startswith(".subannotation"):
-                ann_depth = 1
-                i += 1
-                continue
-            if stripped.startswith("."):
-                m = LOCALS_RE.match(line)
-                if m:
-                    locals_line = m
-                    locals_idx = i
-                insert_at = i
-                i += 1
-                continue
-            if stripped == "":
-                i += 1
-                continue
-            break
-        if not locals_line or insert_at < 0:
-            return block
-        if insert_at < locals_idx:
-            insert_at = locals_idx
-        n = int(locals_line.group(2))
-        if n > 255:
+        if remaining[0] <= 0 or len(block) > 12000:
             return block
         ml = block[0]
         lp = ml.find('(')
@@ -442,23 +405,263 @@ class DexObfuscator:
         if not parts:
             return block
         ins_size = _param_regs(parts[0]) + (0 if _is_static_method(ml) else 1)
-        if n + ins_size + 1 > 16:
+        reg_line = None
+        reg_idx = -1
+        pub_locals = False
+        for idx in range(1, len(block)):
+            st = block[idx].strip()
+            if st == '.end method':
+                break
+            m = LOCALS_RE.match(block[idx])
+            if m:
+                reg_line = m
+                reg_idx = idx
+                pub_locals = True
+                break
+            m = REGISTERS_RE.match(block[idx])
+            if m:
+                reg_line = m
+                reg_idx = idx
+                pub_locals = False
+                break
+        if reg_line is None:
             return block
-        indent = locals_line.group(1)
-        reg = n
-        label = "sv4_%08x" % rng.randrange(1, 0xffffffff)
-        block[locals_idx] = "%s.locals %d" % (indent, n + 1)
-        inject = [
-            "%s    const/16 v%d, 0x0" % (indent, reg),
-            "%s    if-eqz v%d, :%s" % (indent, reg, label),
-            "%s    const/16 v%d, 0x1" % (indent, reg),
-            "%s    const/16 v%d, 0x2" % (indent, reg),
-            "%s    :%s" % (indent, label),
-        ]
-        out.extend(block[1:insert_at + 1])
-        out.extend(inject)
-        out.extend(block[insert_at + 1:])
-        remaining[0] -= 1
+        declared = int(reg_line.group(2))
+        if pub_locals:
+            locals_n = declared
+            total_regs = declared + ins_size
+        else:
+            total_regs = declared
+            locals_n = declared - ins_size
+        if locals_n < 0 or total_regs > 255:
+            return block
+
+        payload_starters = ('.array-data', '.packed-switch', '.sparse-switch')
+        existing_labels = set()
+        payload_labels = set()
+        for idx in range(1, len(block)):
+            st = block[idx].strip()
+            if st.startswith(':'):
+                name = st[1:].split()[0]
+                if name:
+                    existing_labels.add(name)
+
+        used_local = set()
+        range_re = re.compile(r'\{v(\d+)\s*\.\.\s*v(\d+)\}')
+        reg_re = re.compile(r'\bv(\d+)\b')
+        for idx in range(1, len(block)):
+            st = block[idx].strip()
+            if st == '.end method':
+                break
+            if idx == reg_idx or st.startswith('.') or st.startswith(':'):
+                continue
+            for rm in range_re.finditer(st):
+                lo, hi = int(rm.group(1)), int(rm.group(2))
+                for k in range(lo, min(hi, locals_n - 1) + 1):
+                    used_local.add(k)
+            for gm in reg_re.finditer(st):
+                k = int(gm.group(1))
+                if k < locals_n:
+                    used_local.add(k)
+
+        conservative_used = set(used_local)
+        for k in used_local:
+            conservative_used.add(k + 1)
+            conservative_used.add(k - 1)
+        add_local = pub_locals and (total_regs + 1 <= 16) and (locals_n <= 255)
+        scratch = None
+        if add_local:
+            scratch = locals_n
+        else:
+            spare = [k for k in range(min(locals_n, 256)) if k not in conservative_used]
+            if spare:
+                scratch = rng.choice(spare)
+        scratch_ok = scratch is not None
+
+        base_indent = reg_line.group(1)
+        indent = base_indent
+
+        for idx in range(1, len(block)):
+            st = block[idx].strip()
+            if st.startswith(':'):
+                jxt = idx + 1
+                while jxt < len(block) and block[jxt].strip() == '':
+                    jxt += 1
+                if jxt < len(block) and block[jxt].strip().split()[0] in payload_starters:
+                    payload_labels.add(idx)
+
+        counter = [0]
+
+        def gen_label(tag):
+            counter[0] += 1
+            for _ in range(64):
+                name = "cf_%s_%d_%04x" % (tag, counter[0], rng.randrange(0, 0x10000))
+                if name not in existing_labels:
+                    existing_labels.add(name)
+                    return name
+            name = "cf_%s_%d" % (tag, counter[0])
+            existing_labels.add(name)
+            return name
+
+        def junk_lines():
+            lines = []
+            a = rng.randrange(0, 0x7fff)
+            b = rng.randrange(-128, 128)
+            lines.append("%sconst/16 v%d, 0x%x" % (indent, scratch, a))
+            lines.append("%sxor-int/lit8 v%d, v%d, %d" % (indent, scratch, scratch, b))
+            lines.append("%ssub-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
+            for _ in range(rng.randrange(1, 5)):
+                op = rng.randrange(0, 8)
+                if op == 0:
+                    lines.append("%sadd-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
+                elif op == 1:
+                    lines.append("%sxor-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
+                elif op == 2:
+                    lines.append("%smul-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
+                elif op == 3:
+                    lines.append("%ssub-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
+                elif op == 4:
+                    lines.append("%sor-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
+                elif op == 5:
+                    lines.append("%sand-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
+                elif op == 6:
+                    lines.append("%sadd-int/lit8 v%d, v%d, %d" % (indent, scratch, scratch, rng.randrange(-128, 128)))
+                else:
+                    lines.append("%sshl-int/lit8 v%d, v%d, %d" % (indent, scratch, scratch, rng.randrange(0, 8)))
+            return lines
+
+        def opaque_lines():
+            lbl = gen_label("op")
+            a = rng.randrange(0, 0x7fff)
+            b = rng.randrange(-128, 128)
+            lines = [
+                "%sconst/16 v%d, 0x%x" % (indent, scratch, a),
+                "%sxor-int/lit8 v%d, v%d, %d" % (indent, scratch, scratch, b),
+                "%ssub-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch),
+            ]
+            if rng.random() < 0.5:
+                lines.append("%sif-eqz v%d, :%s" % (indent, scratch, lbl))
+                lines.extend(junk_lines())
+                lines.append("%s:%s" % (indent, lbl))
+            else:
+                lines.append("%sif-nez v%d, :%s" % (indent, scratch, lbl))
+                lines.extend(junk_lines())
+                lines.append("%s:%s" % (indent, lbl))
+            return lines
+
+        ann_depth = 0
+        payload_depth = 0
+        code_start = -1
+        if_indices = []
+        candidates = []
+        for idx in range(1, len(block)):
+            raw = block[idx]
+            st = raw.strip()
+            if st == '.end method':
+                break
+            if ann_depth > 0:
+                if st.startswith('.annotation') or st.startswith('.subannotation'):
+                    ann_depth += 1
+                elif st.startswith('.end annotation') or st.startswith('.end subannotation'):
+                    ann_depth -= 1
+                continue
+            if st.startswith('.annotation') or st.startswith('.subannotation'):
+                ann_depth = 1
+                continue
+            if payload_depth > 0:
+                if st in ('.end array-data', '.end packed-switch', '.end sparse-switch'):
+                    payload_depth -= 1
+                continue
+            if st and st.split()[0] in payload_starters:
+                payload_depth = 1
+                continue
+            if st == '' or st.startswith('#') or st.startswith('.'):
+                continue
+            if st.startswith(':'):
+                continue
+            if code_start < 0:
+                code_start = idx
+            m = IF_RE.match(raw)
+            if m:
+                if_indices.append((idx, m))
+            is_invoke = st.startswith('invoke-') or st.startswith('filled-new-array')
+            is_term = (st.startswith('return') or st.startswith('throw') or st.startswith('goto')
+                       or st.startswith('packed-switch') or st.startswith('sparse-switch'))
+            jxt = idx + 1
+            saw_payload = False
+            while jxt < len(block):
+                nxt = block[jxt].strip()
+                if (nxt == '' or nxt.startswith('#') or nxt.startswith('.line')
+                        or nxt.startswith('.local') or nxt.startswith('.end local')
+                        or nxt.startswith('.restart local')):
+                    jxt += 1
+                    continue
+                if nxt.startswith(':'):
+                    if jxt in payload_labels:
+                        saw_payload = True
+                    jxt += 1
+                    continue
+                break
+            next_tok = block[jxt].strip() if jxt < len(block) else ''
+            if next_tok and next_tok.split()[0] in payload_starters:
+                saw_payload = True
+            bad_next = next_tok.startswith('move-result') or saw_payload
+            if not is_invoke and not is_term and not bad_next:
+                candidates.append(idx + 1)
+
+        prologue = []
+        insert_map = {}
+        invert_map = {}
+        budget = remaining[0]
+        used = 0
+        if scratch_ok and code_start >= 0 and budget - used > 0 and rng.random() < 0.95:
+            prologue = opaque_lines()
+            used += 1
+        if if_indices and budget - used > 0:
+            picks = list(if_indices)
+            rng.shuffle(picks)
+            k = min(len(picks), 2 + rng.randrange(0, 3))
+            for idx, m in picks[:k]:
+                if budget - used <= 0:
+                    break
+                cond = m.group(2)
+                inv = IF_INVERSE.get(cond)
+                if not inv:
+                    continue
+                m_indent = m.group(1)
+                skip_lbl = gen_label("skip")
+                repl = ["%sif-%s %s, :%s" % (m_indent, inv, m.group(3), skip_lbl)]
+                if scratch_ok:
+                    repl.extend(junk_lines())
+                repl.append("%sgoto/32 :%s" % (m_indent, m.group(4).lstrip(':')))
+                repl.append("%s:%s" % (m_indent, skip_lbl))
+                invert_map[idx] = repl
+                used += 1
+        if scratch_ok and candidates and budget - used > 0:
+            picks = list(candidates)
+            rng.shuffle(picks)
+            k = min(len(picks), 2 + rng.randrange(0, 3))
+            for idx in picks[:k]:
+                if budget - used <= 0:
+                    break
+                insert_map[idx] = opaque_lines()
+                used += 1
+        if used == 0:
+            return block
+
+        out = []
+        for idx, raw in enumerate(block):
+            if idx == code_start and prologue:
+                out.extend(prologue)
+            if idx in insert_map:
+                out.extend(insert_map[idx])
+            if idx == reg_idx and add_local:
+                out.append("%s.locals %d" % (base_indent, locals_n + 1))
+            elif idx in invert_map:
+                out.extend(invert_map[idx])
+            else:
+                out.append(raw)
+        remaining[0] -= used
         return out
 
     @staticmethod
@@ -653,7 +856,7 @@ class DexObfuscator:
                 self.dex_wrapper_cap = min(500 - self.total_wrappers,
                                            method_room - 2, max(0, proto_room - 2))
                 self.dex_string_cap = 10**9 if strings else 0
-        remaining = [80]
+        remaining = [500000]
         for dirpath, _dirs, files in os.walk(smali_root):
             for fn in files:
                 if not fn.endswith(".smali"):
