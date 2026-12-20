@@ -296,7 +296,13 @@ class DexObfuscator:
                     indent, reg, raw = m.groups()
                     value = _unescape_smali(raw)
                     enc = self._encrypt_string(value, key, enc_mode, aes_key, aes_iv) if value is not None else None
-                    if enc is not None:
+                    reg_num = -1
+                    if reg.startswith('v') and reg[1:].isdigit():
+                        reg_num = int(reg[1:])
+                    elif reg.startswith('p') and reg[1:].isdigit():
+                        # p regs map to high v regs; only safe when we know it's low, skip to be safe
+                        reg_num = 999
+                    if enc is not None and (enc_mode == "aes" or reg_num <= 15):
                         if enc_mode == "aes":
                             out.append('%sconst-string/jumbo %s, "%s"' % (indent, reg, _escape_smali(enc)))
                             out.append('%sinvoke-static/range {%s .. %s}, %s->d(Ljava/lang/String;)Ljava/lang/String;' % (indent, reg, reg, helper))
