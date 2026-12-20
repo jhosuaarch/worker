@@ -309,7 +309,7 @@ class DexObfuscator:
                         else:
                             n = len(enc)
                             arr_label = "enc_%d_%d" % (self.total_strings, self.dex_strings)
-                            out.append('%sconst/16 %s, 0x%x' % (indent, reg, n & 0xffff))
+                            out.append('%sconst %s, 0x%x' % (indent, reg, n & 0xffff))
                             out.append('%snew-array %s, %s, [I' % (indent, reg, reg))
                             out.append('%sfill-array-data %s, :%s' % (indent, reg, arr_label))
                             out.append('%sinvoke-static/range {%s .. %s}, %s->d([I)Ljava/lang/String;' % (indent, reg, reg, helper))
