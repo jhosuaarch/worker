@@ -253,6 +253,48 @@ class DexObfuscator:
                 return None
         return [(ord(c) ^ key ^ (i & 0xffff)) & 0xffff for i, c in enumerate(value)]
 
+    def _add_high_string(self, helper, enc, enc_mode):
+        if self.dex_extra_methods >= self.dex_extra_method_cap:
+            return None
+        if len(self.pending_high_fields) >= self.dex_field_cap:
+            return None
+        self.dex_high_seq += 1
+        tag = "%s_%04d" % (self.dex_high_prefix, self.dex_high_seq)
+        fname = "f" + tag
+        mname = "m" + tag
+        self.pending_high_fields.append(
+            ".field public static %s:Ljava/lang/String;" % fname)
+        if enc_mode == "aes":
+            lines = [
+                ".method public static %s()V" % mname,
+                "    .locals 1",
+                '    const-string/jumbo v0, "%s"' % _escape_smali(enc),
+                "    invoke-static {v0}, %s->d(Ljava/lang/String;)Ljava/lang/String;" % helper,
+                "    move-result-object v0",
+                "    sput-object v0, %s->%s:Ljava/lang/String;" % (helper, fname),
+                "    return-void",
+                ".end method",
+            ]
+        else:
+            lines = [
+                ".method public static %s()V" % mname,
+                "    .locals 1",
+                "    const/16 v0, 0x%x" % len(enc),
+                "    new-array v0, v0, [I",
+                "    fill-array-data v0, :enc_%s" % tag,
+                "    invoke-static {v0}, %s->d([I)Ljava/lang/String;" % helper,
+                "    move-result-object v0",
+                "    sput-object v0, %s->%s:Ljava/lang/String;" % (helper, fname),
+                "    return-void",
+                "    :enc_%s" % tag,
+                "    .array-data 4",
+            ]
+            lines.extend("        0x%x" % (v & 0xffffffff) for v in enc)
+            lines.extend(["    .end array-data", ".end method"])
+        self.pending_high_methods.append("\n".join(lines))
+        self.dex_extra_methods += 1
+        return fname, mname
+
     def _transform_method(self, block, caller, helper, key, rng, options):
         method_line = block[0]
         is_static = " static " in method_line or method_line.rstrip().endswith(" static")
@@ -271,11 +313,20 @@ class DexObfuscator:
                 m = CONST_RE.match(line)
                 if m and helper:
                     indent, reg, raw = m.groups()
-                    if reg.startswith("p") or (reg.startswith("v") and int(reg[1:]) > 15):
-                        out.append(line)
-                        continue
                     value = _unescape_smali(raw)
                     enc = self._encrypt_string(value, key, enc_mode, aes_key, aes_iv) if value is not None else None
+                    if enc is not None and (reg.startswith("p") or (reg.startswith("v") and int(reg[1:]) > 15)):
+                        if reg.startswith("v") and int(reg[1:]) <= 255:
+                            high = self._add_high_string(helper, enc, enc_mode)
+                            if high:
+                                fname, mname = high
+                                out.append('%sinvoke-static {}, %s->%s()V' % (indent, helper, mname))
+                                out.append('%ssget-object %s, %s->%s:Ljava/lang/String;' % (indent, reg, helper, fname))
+                                self.total_strings += 1
+                                self.dex_strings += 1
+                                continue
+                        out.append(line)
+                        continue
                     if enc is not None:
                         if enc_mode == "aes":
                             out.append('%sconst-string/jumbo %s, "%s"' % (indent, reg, _escape_smali(enc)))
@@ -716,15 +767,21 @@ class DexObfuscator:
         if len(header) >= 0x5c:
             type_ids = struct.unpack_from("<I", header, 0x40)[0]
             proto_ids = struct.unpack_from("<I", header, 0x48)[0]
+            field_ids = struct.unpack_from("<I", header, 0x50)[0]
             method_ids = struct.unpack_from("<I", header, 0x58)[0]
         else:
-            type_ids = proto_ids = method_ids = 65536
+            type_ids = proto_ids = field_ids = method_ids = 65536
         helper = None
         key = 0
         self.dex_strings = 0
         self.dex_wrappers = 0
         self.dex_wrapper_cap = 0
         self.dex_string_cap = 0
+        self.dex_field_cap = 0
+        self.dex_high_seq = 0
+        self.dex_high_prefix = "s%08x" % rng.randrange(0x100000, 0xffffffff)
+        self.pending_high_fields = []
+        self.pending_high_methods = []
         enc_mode = (string_mode or "xor").lower().strip()
         if enc_mode not in ("xor", "aes"):
             enc_mode = "xor"
@@ -765,6 +822,7 @@ class DexObfuscator:
                                                method_room - 2, max(0, proto_room - 2))
                     self.dex_extra_method_cap = max(0, method_room - 2)
                     self.dex_string_cap = max(0, 1200 - self.total_strings)
+                    self.dex_field_cap = min(1200, max(0, 65536 - field_ids))
         remaining = [80]
         if helper and (strings or callsite):
             for dirpath, _dirs, files in os.walk(smali_root):
@@ -851,10 +909,19 @@ class DexObfuscator:
                         insert_at = idx
                         break
                 block = method_block.rstrip().splitlines()
+                extra = []
+                if self.pending_high_fields:
+                    extra.extend(self.pending_high_fields)
+                    extra.append("")
+                extra.extend(block)
+                for method_def in self.pending_high_methods:
+                    extra.append("")
+                    extra.extend(method_def.splitlines())
+                extra.append("")
                 if insert_at is not None:
-                    hlines[insert_at:insert_at] = block
+                    hlines[insert_at:insert_at] = extra
                 else:
-                    hlines.extend(block)
+                    hlines.extend(extra)
                 with open(helper_path, "w", encoding="utf-8") as fh:
                     fh.write("\n".join(hlines) + "\n")
         backup = None
