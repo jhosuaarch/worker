@@ -847,10 +847,14 @@ class DexObfuscator:
                     if hlines[idx].strip() == ".end class":
                         insert_at = idx
                         break
+                block = method_block.rstrip().splitlines()
                 if insert_at is not None:
-                    hlines[insert_at:insert_at] = method_block.rstrip().splitlines()
-                    with open(helper_path, "w", encoding="utf-8") as fh:
-                        fh.write("\n".join(hlines) + "\n")
+                    hlines[insert_at:insert_at] = block
+                else:
+                    hlines.extend(block)
+                    hlines.append(".end class")
+                with open(helper_path, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(hlines) + "\n")
         backup = None
         if rename:
             backup = root + "_pre_rename"
