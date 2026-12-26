@@ -271,6 +271,9 @@ class DexObfuscator:
                 m = CONST_RE.match(line)
                 if m and helper:
                     indent, reg, raw = m.groups()
+                    if reg.startswith("p") or (reg.startswith("v") and int(reg[1:]) > 15):
+                        out.append(line)
+                        continue
                     value = _unescape_smali(raw)
                     enc = self._encrypt_string(value, key, enc_mode, aes_key, aes_iv) if value is not None else None
                     if enc is not None:
