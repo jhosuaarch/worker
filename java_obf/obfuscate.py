@@ -34,8 +34,8 @@ def main():
         return 1
 
     worker_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    obf_dir = os.path.join(worker_root, "java_obf")
-    sys.path.insert(0, obf_dir)
+    shellv4_dir = os.path.join(worker_root, "shellv4")
+    sys.path.insert(0, shellv4_dir)
     from dex_obfuscate import DexObfuscator
 
     apktool_jar = os.path.join(worker_root, "secshell", "apktool.jar")

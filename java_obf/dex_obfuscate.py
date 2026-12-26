@@ -14,12 +14,6 @@ INVOKE_RE = re.compile(
 )
 METHOD_RE = re.compile(r'^\s*\.method\s+(.*)$')
 LOCALS_RE = re.compile(r'^(\s*)\.locals\s+(\d+)\s*$')
-REGISTERS_RE = re.compile(r'^(\s*)\.registers\s+(\d+)\s*$')
-IF_RE = re.compile(r'^(\s*)if-(eqz|nez|ltz|gez|gtz|lez|eq|ne|lt|ge|gt|le)\s+(.+?)\s*,\s*(:[A-Za-z0-9_$]+)\s*$')
-IF_INVERSE = {
-    'eqz': 'nez', 'nez': 'eqz', 'ltz': 'gez', 'gez': 'ltz', 'gtz': 'lez', 'lez': 'gtz',
-    'eq': 'ne', 'ne': 'eq', 'lt': 'ge', 'ge': 'lt', 'gt': 'le', 'le': 'gt',
-}
 
 
 def _unescape_smali(value):
@@ -163,29 +157,14 @@ class DexObfuscator:
         if res.returncode != 0:
             raise RuntimeError("SmaliTool %s gagal: %s" % (command, (res.stdout or "")[-4000:]))
 
-    def _helper(self, smali_root, rng, mode="xor"):
-        pkg = "sv4" + rng.randrange(0x10000, 0xfffff).to_bytes(4, "big").hex()
-        cls = "H" + rng.randrange(0x100000, 0xffffff).to_bytes(4, "big").hex()
-        desc = "L%s/%s;" % (pkg, cls)
+    def _helper(self, rng, mode="xor"):
         key = rng.randrange(1, 0x7fff)
-        path = os.path.join(smali_root, pkg, cls + ".smali")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
         if mode == "aes":
             aes_key = bytes(rng.randrange(0, 256) for _ in range(16))
             aes_iv = bytes(rng.randrange(0, 256) for _ in range(16))
             key_bytes = " ".join(str((b if b < 128 else b - 256)) + "t" for b in aes_key)
             iv_bytes = " ".join(str((b if b < 128 else b - 256)) + "t" for b in aes_iv)
-            body = """.class public final %(desc)s
-.super Ljava/lang/Object;
-.source "H.java"
-
-.method private constructor <init>()V
-    .locals 0
-    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
-    return-void
-.end method
-
-.method public static d(Ljava/lang/String;)Ljava/lang/String;
+            body = """.method public static d(Ljava/lang/String;)Ljava/lang/String;
     .locals 8
     :try_start_0
     const/4 v0, 0x0
@@ -228,19 +207,9 @@ class DexObfuscator:
         %(iv_bytes)s
     .end array-data
 .end method
-""" % {"desc": desc, "key_bytes": key_bytes, "iv_bytes": iv_bytes}
+""" % {"key_bytes": key_bytes, "iv_bytes": iv_bytes}
         else:
-            body = """.class public final %(desc)s
-.super Ljava/lang/Object;
-.source "H.java"
-
-.method private constructor <init>()V
-    .locals 0
-    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
-    return-void
-.end method
-
-.method public static d([I)Ljava/lang/String;
+            body = """.method public static d([I)Ljava/lang/String;
     .locals 5
     array-length v1, p0
     new-instance v0, Ljava/lang/StringBuilder;
@@ -250,8 +219,7 @@ class DexObfuscator:
     if-ge v2, v1, :cond_0
     aget v3, p0, v2
     xor-int/2addr v3, v2
-    const v4, 0x%(key)x
-    xor-int/2addr v3, v4
+    xor-int/lit16 v3, v3, 0x%(key)x
     int-to-char v3, v3
     invoke-virtual {v0, v3}, Ljava/lang/StringBuilder;->append(C)Ljava/lang/StringBuilder;
     add-int/lit8 v2, v2, 0x1
@@ -261,10 +229,8 @@ class DexObfuscator:
     move-result-object v0
     return-object v0
 .end method
-""" % {"desc": desc, "key": key}
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(body)
-        return desc, key
+""" % {"key": key}
+        return key, body
 
     def _encrypt_string(self, value, key, mode="xor", aes_key=None, aes_iv=None):
         if len(value) > 4096 or any(ord(c) > 0xffff for c in value):
@@ -300,30 +266,25 @@ class DexObfuscator:
         aes_iv = options.get("aes_iv")
         payloads = []
         for line in block[1:]:
-            if (options["strings"] and self.dex_strings < self.dex_string_cap):
+            if (options["strings"] and self.total_strings < 1200 and
+                    self.dex_strings < self.dex_string_cap):
                 m = CONST_RE.match(line)
                 if m and helper:
                     indent, reg, raw = m.groups()
                     value = _unescape_smali(raw)
                     enc = self._encrypt_string(value, key, enc_mode, aes_key, aes_iv) if value is not None else None
-                    reg_num = -1
-                    if reg.startswith('v') and reg[1:].isdigit():
-                        reg_num = int(reg[1:])
-                    elif reg.startswith('p') and reg[1:].isdigit():
-                        # p regs map to high v regs; only safe when we know it's low, skip to be safe
-                        reg_num = 999
-                    if enc is not None and (enc_mode == "aes" or reg_num <= 15):
+                    if enc is not None:
                         if enc_mode == "aes":
                             out.append('%sconst-string/jumbo %s, "%s"' % (indent, reg, _escape_smali(enc)))
                             out.append('%sinvoke-static/range {%s .. %s}, %s->d(Ljava/lang/String;)Ljava/lang/String;' % (indent, reg, reg, helper))
                             out.append('%smove-result-object %s' % (indent, reg))
                         else:
                             n = len(enc)
-                            arr_label = "enc_%d_%d" % (self.total_strings, self.dex_strings)
-                            out.append('%sconst %s, 0x%x' % (indent, reg, n))
+                            arr_label = "enc_%d" % (self.total_strings)
+                            out.append('%sconst/16 %s, 0x%x' % (indent, reg, n))
                             out.append('%snew-array %s, %s, [I' % (indent, reg, reg))
                             out.append('%sfill-array-data %s, :%s' % (indent, reg, arr_label))
-                            out.append('%sinvoke-static/range {%s .. %s}, %s->d([I)Ljava/lang/String;' % (indent, reg, reg, helper))
+                            out.append('%sinvoke-static {%s}, %s->d([I)Ljava/lang/String;' % (indent, reg, helper))
                             out.append('%smove-result-object %s' % (indent, reg))
                             payloads.append((arr_label, enc))
                         self.total_strings += 1
@@ -381,29 +342,26 @@ class DexObfuscator:
             out.append(line)
         # out already includes .end method (appended in loop)
         end_line = out.pop() if out and out[-1].strip() == ".end method" else ".end method"
-        if payloads:
-            for label, values in payloads:
-                out.append('    :%s' % label)
-                out.append('    .array-data 4')
-                for v in values:
-                    vv = int(v) & 0xffffffff
-                    if vv >= 0x80000000:
-                        vv -= 0x100000000
-                    out.append('        %d' % vv)
-                out.append('    .end array-data')
-        out.append(end_line)
         if wrappers:
             while out and out[-1].strip() == "":
                 out.pop()
             out.extend(wrappers)
             out.append("")
+        if payloads:
+            for label, values in payloads:
+                out.append('    :%s' % label)
+                out.append('    .array-data 4')
+                for v in values:
+                    out.append('        0x%x' % (v & 0xffffffff))
+                out.append('    .end array-data')
+        out.append(end_line)
         return out
 
     def _transform_field(self, line, helper, key, rng, options):
         m = FIELD_LIT_RE.match(line)
         if not m or not helper or not options.get("strings"):
             return line, None
-        if self.dex_strings >= self.dex_string_cap:
+        if self.total_strings >= 1200 or self.dex_strings >= self.dex_string_cap:
             return line, None
         indent, decl, raw = m.groups()
         parsed = self._parse_field_def(".field " + decl.strip())
@@ -455,10 +413,7 @@ class DexObfuscator:
             lines.append('%s:%s' % (indent, label))
             lines.append('%s.array-data 4' % indent)
             for v in enc:
-                vv = int(v) & 0xffffffff
-                if vv >= 0x80000000:
-                    vv -= 0x100000000
-                lines.append('%s    %d' % (indent, vv))
+                lines.append('%s    0x%x' % (indent, v & 0xffffffff))
             lines.append('%s.end array-data' % indent)
         return lines
 
@@ -490,9 +445,9 @@ class DexObfuscator:
             block[locals_idx] = "%s.locals 1" % indent
         block[locals_idx + 1:locals_idx + 1] = code
         if payloads:
-            end_idx = len(block)
-            for idx, ln in enumerate(block):
-                if idx > locals_idx and ln.strip() == ".end method":
+            end_idx = len(block) - 1
+            for idx in range(len(block) - 1, -1, -1):
+                if block[idx].strip() == ".end method":
                     end_idx = idx
                     break
             block[end_idx:end_idx] = self._field_payload_lines(payloads, indent)
@@ -517,7 +472,50 @@ class DexObfuscator:
         return block
 
     def _control_flow(self, block, rng, remaining):
-        if remaining[0] <= 0 or len(block) > 12000:
+        if remaining[0] <= 0:
+            return block
+        out = [block[0]]
+        locals_line = None
+        locals_idx = -1
+        insert_at = -1
+        ann_depth = 0
+        i = 1
+        while i < len(block):
+            line = block[i]
+            stripped = line.strip()
+            if stripped == ".end method":
+                break
+            if ann_depth > 0:
+                if stripped.startswith(".annotation") or stripped.startswith(".subannotation"):
+                    ann_depth += 1
+                elif stripped.startswith(".end annotation") or stripped.startswith(".end subannotation"):
+                    ann_depth -= 1
+                    if ann_depth == 0:
+                        insert_at = i
+                i += 1
+                continue
+            if stripped.startswith(".annotation") or stripped.startswith(".subannotation"):
+                ann_depth = 1
+                i += 1
+                continue
+            if stripped.startswith("."):
+                m = LOCALS_RE.match(line)
+                if m:
+                    locals_line = m
+                    locals_idx = i
+                insert_at = i
+                i += 1
+                continue
+            if stripped == "":
+                i += 1
+                continue
+            break
+        if not locals_line or insert_at < 0:
+            return block
+        if insert_at < locals_idx:
+            insert_at = locals_idx
+        n = int(locals_line.group(2))
+        if n > 255:
             return block
         ml = block[0]
         lp = ml.find('(')
@@ -528,263 +526,23 @@ class DexObfuscator:
         if not parts:
             return block
         ins_size = _param_regs(parts[0]) + (0 if _is_static_method(ml) else 1)
-        reg_line = None
-        reg_idx = -1
-        pub_locals = False
-        for idx in range(1, len(block)):
-            st = block[idx].strip()
-            if st == '.end method':
-                break
-            m = LOCALS_RE.match(block[idx])
-            if m:
-                reg_line = m
-                reg_idx = idx
-                pub_locals = True
-                break
-            m = REGISTERS_RE.match(block[idx])
-            if m:
-                reg_line = m
-                reg_idx = idx
-                pub_locals = False
-                break
-        if reg_line is None:
+        if n + ins_size + 1 > 16:
             return block
-        declared = int(reg_line.group(2))
-        if pub_locals:
-            locals_n = declared
-            total_regs = declared + ins_size
-        else:
-            total_regs = declared
-            locals_n = declared - ins_size
-        if locals_n < 0 or total_regs > 255:
-            return block
-
-        payload_starters = ('.array-data', '.packed-switch', '.sparse-switch')
-        existing_labels = set()
-        payload_labels = set()
-        for idx in range(1, len(block)):
-            st = block[idx].strip()
-            if st.startswith(':'):
-                name = st[1:].split()[0]
-                if name:
-                    existing_labels.add(name)
-
-        used_local = set()
-        range_re = re.compile(r'\{v(\d+)\s*\.\.\s*v(\d+)\}')
-        reg_re = re.compile(r'\bv(\d+)\b')
-        for idx in range(1, len(block)):
-            st = block[idx].strip()
-            if st == '.end method':
-                break
-            if idx == reg_idx or st.startswith('.') or st.startswith(':'):
-                continue
-            for rm in range_re.finditer(st):
-                lo, hi = int(rm.group(1)), int(rm.group(2))
-                for k in range(lo, min(hi, locals_n - 1) + 1):
-                    used_local.add(k)
-            for gm in reg_re.finditer(st):
-                k = int(gm.group(1))
-                if k < locals_n:
-                    used_local.add(k)
-
-        conservative_used = set(used_local)
-        for k in used_local:
-            conservative_used.add(k + 1)
-            conservative_used.add(k - 1)
-        add_local = pub_locals and (total_regs + 1 <= 16) and (locals_n <= 255)
-        scratch = None
-        if add_local:
-            scratch = locals_n
-        else:
-            spare = [k for k in range(min(locals_n, 256)) if k not in conservative_used]
-            if spare:
-                scratch = rng.choice(spare)
-        scratch_ok = scratch is not None
-
-        base_indent = reg_line.group(1)
-        indent = base_indent
-
-        for idx in range(1, len(block)):
-            st = block[idx].strip()
-            if st.startswith(':'):
-                jxt = idx + 1
-                while jxt < len(block) and block[jxt].strip() == '':
-                    jxt += 1
-                if jxt < len(block) and block[jxt].strip().split()[0] in payload_starters:
-                    payload_labels.add(idx)
-
-        counter = [0]
-
-        def gen_label(tag):
-            counter[0] += 1
-            for _ in range(64):
-                name = "cf_%s_%d_%04x" % (tag, counter[0], rng.randrange(0, 0x10000))
-                if name not in existing_labels:
-                    existing_labels.add(name)
-                    return name
-            name = "cf_%s_%d" % (tag, counter[0])
-            existing_labels.add(name)
-            return name
-
-        def junk_lines():
-            lines = []
-            a = rng.randrange(0, 0x7fff)
-            b = rng.randrange(-128, 128)
-            lines.append("%sconst/16 v%d, 0x%x" % (indent, scratch, a))
-            lines.append("%sxor-int/lit8 v%d, v%d, %d" % (indent, scratch, scratch, b))
-            lines.append("%ssub-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
-            for _ in range(rng.randrange(1, 5)):
-                op = rng.randrange(0, 8)
-                if op == 0:
-                    lines.append("%sadd-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
-                elif op == 1:
-                    lines.append("%sxor-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
-                elif op == 2:
-                    lines.append("%smul-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
-                elif op == 3:
-                    lines.append("%ssub-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
-                elif op == 4:
-                    lines.append("%sor-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
-                elif op == 5:
-                    lines.append("%sand-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch))
-                elif op == 6:
-                    lines.append("%sadd-int/lit8 v%d, v%d, %d" % (indent, scratch, scratch, rng.randrange(-128, 128)))
-                else:
-                    lines.append("%sshl-int/lit8 v%d, v%d, %d" % (indent, scratch, scratch, rng.randrange(0, 8)))
-            return lines
-
-        def opaque_lines():
-            lbl = gen_label("op")
-            a = rng.randrange(0, 0x7fff)
-            b = rng.randrange(-128, 128)
-            lines = [
-                "%sconst/16 v%d, 0x%x" % (indent, scratch, a),
-                "%sxor-int/lit8 v%d, v%d, %d" % (indent, scratch, scratch, b),
-                "%ssub-int v%d, v%d, v%d" % (indent, scratch, scratch, scratch),
-            ]
-            if rng.random() < 0.5:
-                lines.append("%sif-eqz v%d, :%s" % (indent, scratch, lbl))
-                lines.extend(junk_lines())
-                lines.append("%s:%s" % (indent, lbl))
-            else:
-                lines.append("%sif-nez v%d, :%s" % (indent, scratch, lbl))
-                lines.extend(junk_lines())
-                lines.append("%s:%s" % (indent, lbl))
-            return lines
-
-        ann_depth = 0
-        payload_depth = 0
-        code_start = -1
-        if_indices = []
-        candidates = []
-        for idx in range(1, len(block)):
-            raw = block[idx]
-            st = raw.strip()
-            if st == '.end method':
-                break
-            if ann_depth > 0:
-                if st.startswith('.annotation') or st.startswith('.subannotation'):
-                    ann_depth += 1
-                elif st.startswith('.end annotation') or st.startswith('.end subannotation'):
-                    ann_depth -= 1
-                continue
-            if st.startswith('.annotation') or st.startswith('.subannotation'):
-                ann_depth = 1
-                continue
-            if payload_depth > 0:
-                if st in ('.end array-data', '.end packed-switch', '.end sparse-switch'):
-                    payload_depth -= 1
-                continue
-            if st and st.split()[0] in payload_starters:
-                payload_depth = 1
-                continue
-            if st == '' or st.startswith('#') or st.startswith('.'):
-                continue
-            if st.startswith(':'):
-                continue
-            if code_start < 0:
-                code_start = idx
-            m = IF_RE.match(raw)
-            if m:
-                if_indices.append((idx, m))
-            is_invoke = st.startswith('invoke-') or st.startswith('filled-new-array')
-            is_term = (st.startswith('return') or st.startswith('throw') or st.startswith('goto')
-                       or st.startswith('packed-switch') or st.startswith('sparse-switch'))
-            jxt = idx + 1
-            saw_payload = False
-            while jxt < len(block):
-                nxt = block[jxt].strip()
-                if (nxt == '' or nxt.startswith('#') or nxt.startswith('.line')
-                        or nxt.startswith('.local') or nxt.startswith('.end local')
-                        or nxt.startswith('.restart local')):
-                    jxt += 1
-                    continue
-                if nxt.startswith(':'):
-                    if jxt in payload_labels:
-                        saw_payload = True
-                    jxt += 1
-                    continue
-                break
-            next_tok = block[jxt].strip() if jxt < len(block) else ''
-            if next_tok and next_tok.split()[0] in payload_starters:
-                saw_payload = True
-            bad_next = next_tok.startswith('move-result') or saw_payload
-            if not is_invoke and not is_term and not bad_next:
-                candidates.append(idx + 1)
-
-        prologue = []
-        insert_map = {}
-        invert_map = {}
-        budget = remaining[0]
-        used = 0
-        if scratch_ok and code_start >= 0 and budget - used > 0 and rng.random() < 0.95:
-            prologue = opaque_lines()
-            used += 1
-        if if_indices and budget - used > 0:
-            picks = list(if_indices)
-            rng.shuffle(picks)
-            k = min(len(picks), 2 + rng.randrange(0, 3))
-            for idx, m in picks[:k]:
-                if budget - used <= 0:
-                    break
-                cond = m.group(2)
-                inv = IF_INVERSE.get(cond)
-                if not inv:
-                    continue
-                m_indent = m.group(1)
-                skip_lbl = gen_label("skip")
-                repl = ["%sif-%s %s, :%s" % (m_indent, inv, m.group(3), skip_lbl)]
-                if scratch_ok:
-                    repl.extend(junk_lines())
-                repl.append("%sgoto/32 :%s" % (m_indent, m.group(4).lstrip(':')))
-                repl.append("%s:%s" % (m_indent, skip_lbl))
-                invert_map[idx] = repl
-                used += 1
-        if scratch_ok and candidates and budget - used > 0:
-            picks = list(candidates)
-            rng.shuffle(picks)
-            k = min(len(picks), 2 + rng.randrange(0, 3))
-            for idx in picks[:k]:
-                if budget - used <= 0:
-                    break
-                insert_map[idx] = opaque_lines()
-                used += 1
-        if used == 0:
-            return block
-
-        out = []
-        for idx, raw in enumerate(block):
-            if idx == code_start and prologue:
-                out.extend(prologue)
-            if idx in insert_map:
-                out.extend(insert_map[idx])
-            if idx == reg_idx and add_local:
-                out.append("%s.locals %d" % (base_indent, locals_n + 1))
-            elif idx in invert_map:
-                out.extend(invert_map[idx])
-            else:
-                out.append(raw)
-        remaining[0] -= used
+        indent = locals_line.group(1)
+        reg = n
+        label = "sv4_%08x" % rng.randrange(1, 0xffffffff)
+        block[locals_idx] = "%s.locals %d" % (indent, n + 1)
+        inject = [
+            "%s    const/16 v%d, 0x0" % (indent, reg),
+            "%s    if-eqz v%d, :%s" % (indent, reg, label),
+            "%s    const/16 v%d, 0x1" % (indent, reg),
+            "%s    const/16 v%d, 0x2" % (indent, reg),
+            "%s    :%s" % (indent, label),
+        ]
+        out.extend(block[1:insert_at + 1])
+        out.extend(inject)
+        out.extend(block[insert_at + 1:])
+        remaining[0] -= 1
         return out
 
     @staticmethod
@@ -964,36 +722,53 @@ class DexObfuscator:
         self.dex_wrappers = 0
         self.dex_wrapper_cap = 0
         self.dex_string_cap = 0
-        self.dex_extra_methods = 0
-        self.dex_extra_method_cap = 0
-        self.field_seq = 0
         enc_mode = (string_mode or "xor").lower().strip()
         if enc_mode not in ("xor", "aes"):
             enc_mode = "xor"
         aes_key = bytes(rng.randrange(0, 256) for _ in range(16)) if enc_mode == "aes" else None
         aes_iv = bytes(rng.randrange(0, 256) for _ in range(16)) if enc_mode == "aes" else None
+        options = {"strings": strings, "callsite": callsite, "string_mode": enc_mode, "aes_key": aes_key, "aes_iv": aes_iv}
+        self.dex_extra_methods = 0
+        self.dex_extra_method_cap = 0
         options = {"strings": strings, "callsite": callsite, "string_mode": enc_mode,
                    "aes_key": aes_key, "aes_iv": aes_iv}
+        helper_path = None
+        method_block = None
         if strings or callsite:
             # Method/proto/type indices are 16-bit; never overflow a near-full dex.
             method_room = max(0, 65536 - method_ids)
             proto_room = max(0, 65536 - proto_ids)
             if method_room >= 2 and proto_room > 0 and type_ids < 65536:
-                helper, key = self._helper(smali_root, rng, enc_mode)
-                self.dex_wrapper_cap = min(500 - self.total_wrappers,
-                                           method_room - 2, max(0, proto_room - 2))
-                self.dex_extra_method_cap = max(0, method_room - 2)
-                self.dex_string_cap = 10**9 if strings else 0
-        remaining = [500000]
+                for dirpath, _dirs, files in os.walk(smali_root):
+                    for fn in files:
+                        if not fn.endswith(".smali"):
+                            continue
+                        candidate = os.path.join(dirpath, fn)
+                        with open(candidate, "r", encoding="utf-8", errors="replace") as fh:
+                            for line in fh:
+                                if line.startswith(".class "):
+                                    m = re.search(r'(L[^;\s]+;)', line)
+                                    if m:
+                                        helper = m.group(1)
+                                        helper_path = candidate
+                                    break
+                        if helper:
+                            break
+                    if helper:
+                        break
+                if helper:
+                    key, method_block = self._helper(rng, enc_mode)
+                    self.dex_wrapper_cap = min(500 - self.total_wrappers,
+                                               method_room - 2, max(0, proto_room - 2))
+                    self.dex_extra_method_cap = max(0, method_room - 2)
+                    self.dex_string_cap = max(0, 1200 - self.total_strings)
+        remaining = [80]
         if helper and (strings or callsite):
-            skip = os.sep + helper[1:-1].replace('/', os.sep) + ".smali"
             for dirpath, _dirs, files in os.walk(smali_root):
                 for fn in files:
                     if not fn.endswith(".smali"):
                         continue
                     path = os.path.join(dirpath, fn)
-                    if path.endswith(skip):
-                        continue
                     with open(path, "r", encoding="utf-8", errors="replace") as fh:
                         lines = fh.read().splitlines()
                     caller = None
@@ -1017,7 +792,8 @@ class DexObfuscator:
                     transformed = []
                     field_inits = []
                     for line in lines:
-                        new_line, field_init = self._transform_field(line, helper, key, rng, options)
+                        new_line, field_init = self._transform_field(
+                            line, helper, key, rng, options)
                         if field_init is not None and not has_clinit and not can_new_clinit:
                             transformed.append(line)
                             continue
@@ -1063,6 +839,18 @@ class DexObfuscator:
                         self.dex_extra_methods += 1
                     with open(path, "w", encoding="utf-8") as fh:
                         fh.write("\n".join(out) + "\n")
+            if method_block and helper_path and os.path.isfile(helper_path):
+                with open(helper_path, "r", encoding="utf-8", errors="replace") as fh:
+                    hlines = fh.read().splitlines()
+                insert_at = None
+                for idx in range(len(hlines) - 1, -1, -1):
+                    if hlines[idx].strip() == ".end class":
+                        insert_at = idx
+                        break
+                if insert_at is not None:
+                    hlines[insert_at:insert_at] = method_block.rstrip().splitlines()
+                    with open(helper_path, "w", encoding="utf-8") as fh:
+                        fh.write("\n".join(hlines) + "\n")
         backup = None
         if rename:
             backup = root + "_pre_rename"
